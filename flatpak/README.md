@@ -1,5 +1,16 @@
 # Flatpak packaging
 
+> [!WARNING]
+> **Do not submit this packaging to Flathub as-is.**
+>
+> These manifest files were generated with AI assistance. Flathub's
+> [Generative AI policy](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy)
+> prohibits manifests containing AI-generated or AI-assisted content — even
+> when disclosed — and prohibits using AI tools or agents to generate or
+> automate submission pull requests or review interactions. The packaging is
+> fine for local or self-hosted Flatpak builds; a Flathub submission would
+> need to be re-authored by a human from scratch.
+
 Flatpak manifest for **ScreenRec Lite 2.1.4**, built on `org.gnome.Platform//50`.
 
 ## Build
@@ -33,16 +44,25 @@ flatpak run io.github.cagustinenriquez.ScreenRecLite
 - `--filesystem=xdg-videos` for the default `~/Videos/ScreenRecorder` output
 - `--filesystem=xdg-run/pipewire-0` for the portal's PipeWire stream
 
-## Submitting to Flathub
+## Flathub status
 
-The AppStream screenshot lives in `snap/gui/screenshot.png`; the metainfo
-references it through an immutable `raw.githubusercontent.com` URL pinned to
-the commit that added it, so it is valid even before merging to `main`.
+This packaging **cannot be submitted to Flathub as-is** (see the warning at
+the top). Per Flathub's
+[Generative AI policy](https://docs.flathub.org/docs/for-app-authors/requirements#generative-ai-policy),
+manifests must not contain AI-generated or AI-assisted content — even if it
+is disclosed — and submission pull requests and review interactions must not
+be generated or automated by AI tools or agents.
 
-To submit: fork `flathub/flathub`, create a branch named
-`io.github.cagustinenriquez.ScreenRecLite`, copy these files to the repo root
-(the manifest, both JSON modules, the `.desktop` and the `.metainfo.xml`), and
-open the pull request against the `new-pr` branch.
+A compliant submission would require a human maintainer to:
 
-Before submitting, rebuild and run the app on both an X11/XWayland and a
-Wayland session, including a real recording with system audio.
+- re-author the manifest and auxiliary files from scratch, without
+  AI-generated or AI-assisted content,
+- record a demo video of the Flatpak build running on Linux (screen and
+  system audio),
+- open the pull request through the GitHub web interface against `new-pr`
+  using Flathub's official checklist, including the AI disclosure and the
+  attestation that no AI tools or agents were used for the submission or
+  its review interactions.
+
+For local or self-hosted distribution, the build instructions above apply
+unchanged.
