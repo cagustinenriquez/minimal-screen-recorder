@@ -18,8 +18,9 @@ flatpak run io.github.cagustinenriquez.ScreenRecLite
   `_tkinter` extension with [tkinter-standalone](https://github.com/iwalton3/tkinter-standalone)
   (the same pattern Flathub's PySolFC uses).
 - **`python3-modules.json`** — `mss`, `numpy` and `opencv-python-headless`,
-  pinned to the versions the project's venv was tested with. PyGObject and
-  GStreamer come from the GNOME runtime (used for Wayland capture).
+  pinned to the versions the project's venv was tested with. The module ships
+  both x86_64 and aarch64 wheels; pip selects the matching one at build time,
+  so a single manifest covers Flathub's two architectures.
 - **Runtime binaries** — the GNOME runtime already provides `ffmpeg`,
   `ffprobe`, `pactl`, `parec` and the GStreamer `pipewire` plugin, so no
   extra system modules are needed.
@@ -32,10 +33,19 @@ flatpak run io.github.cagustinenriquez.ScreenRecLite
 - `--filesystem=xdg-videos` for the default `~/Videos/ScreenRecorder` output
 - `--filesystem=xdg-run/pipewire-0` for the portal's PipeWire stream
 
-## Notes for a Flathub submission
+## Submitting to Flathub
 
-- The upstream repo has no `LICENSE` file; add one (README says MIT) and
-  install it to `/app/share/licenses/io.github.cagustinenriquez.ScreenRecLite/`.
-- AppStream screenshots are required by Flathub; none are available yet.
-- Verify `flatpak-builder` builds with the exact SDK and run the app on both
-  an X11 (or XWayland) and a Wayland session, including a real recording.
+The files in this directory are ready to become the initial Flathub
+submission; the root `LICENSE` file (MIT) covers the licensing requirement.
+Two things must happen before or during the submission:
+
+1. Add at least one AppStream screenshot to the metainfo (required by Flathub)
+   and make sure the referenced URL is live on `main` once the change is
+   merged.
+2. Open the submission PR: fork `flathub/flathub`, create a branch named
+   `io.github.cagustinenriquez.ScreenRecLite`, copy these files to the repo
+   root (the manifest, both JSON modules, the `.desktop` and the
+   `.metainfo.xml`), and open the pull request against the `new-pr` branch.
+
+Before submitting, rebuild and run the app on both an X11/XWayland and a
+Wayland session, including a real recording with system audio.
