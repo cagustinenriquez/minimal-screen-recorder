@@ -35,17 +35,14 @@ flatpak run io.github.cagustinenriquez.ScreenRecLite
 
 ## Submitting to Flathub
 
-The files in this directory are ready to become the initial Flathub
-submission; the root `LICENSE` file (MIT) covers the licensing requirement.
-Two things must happen before or during the submission:
+The AppStream screenshot lives in `snap/gui/screenshot.png`; the metainfo
+references it through an immutable `raw.githubusercontent.com` URL pinned to
+the commit that added it, so it is valid even before merging to `main`.
 
-1. Add at least one AppStream screenshot to the metainfo (required by Flathub)
-   and make sure the referenced URL is live on `main` once the change is
-   merged.
-2. Open the submission PR: fork `flathub/flathub`, create a branch named
-   `io.github.cagustinenriquez.ScreenRecLite`, copy these files to the repo
-   root (the manifest, both JSON modules, the `.desktop` and the
-   `.metainfo.xml`), and open the pull request against the `new-pr` branch.
+To submit: fork `flathub/flathub`, create a branch named
+`io.github.cagustinenriquez.ScreenRecLite`, copy these files to the repo root
+(the manifest, both JSON modules, the `.desktop` and the `.metainfo.xml`), and
+open the pull request against the `new-pr` branch.
 
 Before submitting, rebuild and run the app on both an X11/XWayland and a
 Wayland session, including a real recording with system audio.

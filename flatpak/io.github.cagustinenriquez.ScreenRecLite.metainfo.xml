@@ -33,6 +33,12 @@
     <name>Carlos Agustín Enríquez</name>
   </developer>
   <content_rating type="oars-1.1"/>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Main window</caption>
+      <image>https://raw.githubusercontent.com/cagustinenriquez/minimal-screen-recorder/bf5d596d2772e9356dd695c5160005576a48292c/snap/gui/screenshot.png</image>
+    </screenshot>
+  </screenshots>
   <releases>
     <release version="2.1.4" date="2026-11-09">
       <description>
