@@ -6,19 +6,26 @@ Checks that:
   - the recording window warns when no new frames arrive
   - the warning goes away when frames come again
   - a recording with no frames saves the sound as .wav and says so
+  - the recording timer stops counting while paused
+  - closing the window while a recording is being saved waits for the save
+    (closing mid-save cut a 21-minute video in half in 2.1.4)
+  - the delayed backup cleanup after Stop doesn't touch a recording started
+    meanwhile (it removed the sound of a recording started 30 s after Stop)
+  - recording and saving are shown in the main window, with no extra windows
 """
 
 import os
 import sys
 import tempfile
 import time
+import threading
 import tkinter as tk
 from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, os.environ.get("APP_DIR", os.getcwd()))
 import ui  # noqa: E402
-from ui import ProgressWindow, RecorderApp  # noqa: E402
+from ui import RecorderApp, RecordingPanel  # noqa: E402
 
 results = []
 
@@ -39,7 +46,9 @@ class Stub:
             recording=True, paused=False, frames_recorded=0, capture_error=None
         )
         timer = SimpleNamespace(is_running=False)
-        self.progress_window = ProgressWindow(root, timer)
+        self.recording_panel = RecordingPanel(root, timer)
+        self.recording_panel.frame.grid()
+        self.recording_panel.show_recording()
         self._watch_frames = -1
         self._watch_since = None
         self._capture_warned = False
@@ -50,6 +59,12 @@ class Stub:
 
     def _watch_capture(self):
         RecorderApp._watch_capture(self)
+
+    def _set_on_top(self, on_top):
+        RecorderApp._set_on_top(self, on_top)
+
+    def _message(self, show, title, text):
+        RecorderApp._message(self, show, title, text)
 
 
 def pump(root, seconds):
@@ -68,12 +83,12 @@ def main():
 
     app._watch_capture()
     pump(root, 1.5)
-    status = app.progress_window.status_label.cget("text")
+    status = app.recording_panel.status_label.cget("text")
     record("warns when no frames arrive", "NO PICTURE" in status, f"status: {status!r}")
 
     app.recorder.frames_recorded = 50
     pump(root, 0.5)
-    status = app.progress_window.status_label.cget("text")
+    status = app.recording_panel.status_label.cget("text")
     record("warning clears when frames come back", "RECORDING" in status,
            f"status: {status!r}")
 
@@ -103,9 +118,187 @@ def main():
            bool(shown) and "no picture" in shown[0][1], f"{shown[:1]}")
     root.destroy()
 
+    # Timer: paused time isn't counted
+    from utils import RecordingTimer
+
+    timer = RecordingTimer()
+    timer.start()
+    time.sleep(0.3)
+    timer.pause()
+    paused_value = timer.get_elapsed()
+    time.sleep(0.6)
+    still = timer.get_elapsed()
+    timer.resume()
+    time.sleep(0.3)
+    total = timer.get_elapsed()
+    record("timer stands still while paused", still == paused_value,
+           f"{paused_value:.2f}s -> {still:.2f}s")
+    record("timer leaves paused time out after resuming", 0.55 < total < 0.8,
+           f"{total:.2f}s counted for 0.6s recorded + 0.6s paused")
+
+
+def closing_test():
+    import threading
+
+    root = tk.Tk()
+    root.withdraw()
+    app = Stub(root)
+    app.recorder = None
+    app.audio_capture = None
+    app.config = SimpleNamespace(remember_window_position=False)
+    app._closing_after_save = False
+    done = threading.Event()
+    app._saving_thread = threading.Thread(target=done.wait, daemon=True)
+    app._saving_thread.start()
+    for name in ("_is_saving", "_close_when_saved", "_finish_closing"):
+        setattr(app, name, getattr(RecorderApp, name).__get__(app))
+    infos = []
+    ui.messagebox.showinfo = lambda title, msg: infos.append(msg)
+
+    def alive():
+        try:
+            return bool(root.winfo_exists())
+        except tk.TclError:
+            return False
+
+    RecorderApp.on_closing(app)
+    pump(root, 1.0)
+    record("closing while saving keeps the app open", alive(),
+           f"told the user: {infos[:1]}")
+    record("closing while saving tells the user", bool(infos) and "saved" in infos[0])
+
+    done.set()
+    end = time.monotonic() + 4
+    while alive() and time.monotonic() < end:
+        try:
+            root.update()
+        except tk.TclError:
+            break
+        time.sleep(0.02)
+    record("app closes by itself once saved", not alive())
+
+
+def backup_cleanup_test():
+    import threading
+
+    def run(new_recording_started):
+        root = tk.Tk()
+        root.withdraw()
+        app = SimpleNamespace(root=root, logger=SimpleNamespace(warning=lambda m: None))
+        app._session = 1
+        app.BACKUP_CLEANUP_MS = 200
+        app.recorder = SimpleNamespace(recording=False)  # still starting up
+        app.start_btn = tk.Button(root, state=tk.DISABLED)
+        cleaned = []
+        app._cleanup_recording = lambda: cleaned.append(True)
+        finished = threading.Thread(target=lambda: None)
+        finished.start()
+        finished.join()
+        RecorderApp._schedule_backup_cleanup(app, finished, "after stop")
+        if new_recording_started:
+            app._session += 1  # Start pressed before the 30 s are up
+        pump(root, 0.6)
+        root.destroy()
+        return bool(cleaned)
+
+    record("backup cleanup leaves a new recording alone", not run(True))
+    record("backup cleanup still re-enables buttons when needed", run(False))
+
+
+def single_window_test():
+    """The real main window shows recording and saving itself."""
+    root = tk.Tk()
+    app = RecorderApp(root)
+    app.recording_timer.start()
+    panel = app.recording_panel
+
+    def toplevels():
+        return [w for w in root.winfo_children() if isinstance(w, tk.Toplevel)]
+
+    def shown(widget):
+        root.update_idletasks()
+        return bool(widget.winfo_ismapped())
+
+    pump(root, 0.3)
+    idle_height = root.winfo_height()
+    record("panel hidden when not recording", not shown(panel.frame))
+
+    # What the app asked for: reading -topmost back needs a window manager
+    # to confirm it, and the test display has none.
+    requested = {"on_top": False}
+    real_attributes = root.attributes
+
+    def spy_attributes(*args):
+        if len(args) == 2 and args[0] == "-topmost":
+            requested["on_top"] = bool(args[1])
+        return real_attributes(*args)
+
+    root.attributes = spy_attributes
+
+    def on_top():
+        return requested["on_top"]
+
+    record("not kept on top when idle", not on_top())
+    panel.show_recording()
+    app._set_on_top(True)  # as _begin_recording does
+    pump(root, 1.3)
+    record("kept on top while recording", on_top())
+    record("recording shows the timer in the main window",
+           shown(panel.frame) and shown(panel.time_label)
+           and panel.time_label.cget("text") == "00:00:01" and not toplevels(),
+           f"timer {panel.time_label.cget('text')!r}, extra windows: {len(toplevels())}")
+    record("main window grows to fit the panel", root.winfo_height() > idle_height,
+           f"{idle_height} -> {root.winfo_height()} px")
+
+    panel.set_paused(True)
+    record("pause shows in the panel", "PAUSED" in panel.status_label.cget("text"))
+    panel.set_paused(False)
+
+    app.recording_timer.stop()
+    stopped = panel.time_label.cget("text")
+    pump(root, 1.2)
+    record("timer stops counting when the recording stops",
+           panel.time_label.cget("text") == stopped,
+           f"{stopped!r} -> {panel.time_label.cget('text')!r}")
+
+    # Saving is started from the stop thread
+    def save():
+        root.after(0, panel.show_saving)
+        root.after(0, panel.update_progress, 42.0, "Encoding...")
+
+    # Calls from another thread need the main loop running, as in the app
+    root.after(0, lambda: threading.Thread(target=save, daemon=True).start())
+    root.after(500, root.quit)
+    root.mainloop()
+    root.update_idletasks()
+    record("main window fits the saving view",
+           root.winfo_height() >= root.winfo_reqheight(),
+           f"window {root.winfo_height()} px, needs {root.winfo_reqheight()} px")
+    record("saving shows progress in the main window",
+           shown(panel.progress_bar) and not shown(panel.time_label)
+           and panel.percentage_label.cget("text") == "42.0%" and not toplevels(),
+           f"{panel.percentage_label.cget('text')!r}, extra windows: {len(toplevels())}")
+
+    record("still on top while saving", on_top())
+    shown_on_top = []
+    app._message(lambda title, text: shown_on_top.append(on_top()), "t", "m")
+    record("message boxes aren't covered by the window", shown_on_top == [False],
+           f"on top when shown: {shown_on_top}")
+    app._set_on_top(True)
+    app._cleanup_recording()
+    pump(root, 0.3)
+    record("not on top after the recording is done", not on_top())
+    record("panel hidden and window shrinks back after saving",
+           not shown(panel.frame) and root.winfo_height() == idle_height,
+           f"height {root.winfo_height()} (idle {idle_height})")
+    root.destroy()
+
 
 try:
     main()
+    closing_test()
+    backup_cleanup_test()
+    single_window_test()
 except Exception as e:  # noqa: BLE001
     import traceback
     traceback.print_exc()

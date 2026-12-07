@@ -12,7 +12,9 @@ Repo: github.com/cagustinenriquez/minimal-screen-recorder. Store account: `agust
   retries once with `-c:v copy` if the H.264 re-encode fails; if both fail, `ui._keep_unmerged`
   saves `<name>.avi` + `<name>.wav` side by side and tells the user
 - `wayland_capture.py`: Wayland capture via the ScreenCast portal + GStreamer pipewiresrc
-- `audio.py`: routes chosen apps to a `record_sink` null sink, records it with `parec`
+- `audio.py`: routes chosen apps to a `record_sink` null sink, records it with `parec`.
+  "Record my microphone" records the default input with a second `parec` (never through
+  `record_sink`: its loopback would play the mic on the speakers) and mixes it in on Stop
 - `snap_compat.py`: makes `ctypes.util.find_library` work inside the snap (needed by mss)
 - `config.py`: settings in `recorder_config.json`
 - `snap/snapcraft.yaml`: core24 + gnome extension; `snap/gui/`: .desktop and icon
@@ -72,8 +74,10 @@ uv run app.py
 - Nothing goes to the Snap Store or GitHub releases without the user's go-ahead.
   Releases use the `release` skill (`.claude/skills/release/SKILL.md`).
 - Snap specifics:
-  - `audio-record` isn't auto-connected yet (forum request
-    https://forum.snapcraft.io/t/screenrec-lite-auto-connect-audio-record/54086). The app
-    detects it with `snapctl is-connected` and tells the user the `snap connect` command.
+  - `audio-record` is auto-connected by the store since 2026-11-10 (forum request
+    https://forum.snapcraft.io/t/screenrec-lite-auto-connect-audio-record/54086). Local
+    `--dangerous` installs still need `sudo snap connect screenrec-lite:audio-record`, and
+    users can disconnect it, so the app still checks with `snapctl is-connected` and shows
+    the command when it's missing.
   - Keep the `pulseaudio` plug: `pactl load-module` may need it.
   - Inside the snap, `xdg-open` goes through `snapctl user-open`.
