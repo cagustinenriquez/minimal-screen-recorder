@@ -46,6 +46,11 @@ class ProgressWindow:
         # Make window stay on top
         self.window.attributes("-topmost", True)
 
+        # Closed with the title-bar X: the recording goes on, the window's
+        # widgets are gone, so every later update must be skipped.
+        self.closed = False
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+
         self._setup_ui()
         self._update_progress()
 
@@ -86,6 +91,8 @@ class ProgressWindow:
 
     def _update_progress(self):
         """Update progress display."""
+        if self.closed:
+            return
         if self.timer.is_running:
             elapsed = self.timer.get_formatted_elapsed()
             self.time_label.config(text=elapsed)
@@ -93,31 +100,46 @@ class ProgressWindow:
             # Schedule next update
             self.window.after(1000, self._update_progress)
 
+    def _config(self, widget, **options):
+        """Change a widget unless the window is gone (closed by the user)."""
+        if self.closed:
+            return
+        try:
+            widget.config(**options)
+        except tk.TclError:
+            self.closed = True
+
     def update_info(self, text: str):
         """Update the info label."""
-        self.info_label.config(text=text)
+        self._config(self.info_label, text=text)
 
     def show_capture_warning(self, text: str | None):
         """Show (or clear, with None) a warning that the screen isn't captured."""
         if text:
-            self.status_label.config(text="⚠️ NO PICTURE", fg="#ff6b6b")
-            self.info_label.config(text=text, fg="#ff6b6b", wraplength=280)
+            self._config(self.status_label, text="⚠️ NO PICTURE", fg="#ff6b6b")
+            self._config(self.info_label, text=text, fg="#ff6b6b", wraplength=280)
         else:
-            self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
-            self.info_label.config(text="", fg="#ffffff")
+            self._config(self.status_label, text="🔴 RECORDING", fg="#ffffff")
+            self._config(self.info_label, text="", fg="#ffffff")
 
     def set_paused(self, paused: bool):
         """Update UI for pause state."""
         if paused:
-            self.status_label.config(text="⏸️ PAUSED")
-            self.pause_btn.config(text="▶️ Resume")
+            self._config(self.status_label, text="⏸️ PAUSED")
+            self._config(self.pause_btn, text="▶️ Resume")
         else:
-            self.status_label.config(text="🔴 RECORDING")
-            self.pause_btn.config(text="⏸️ Pause")
+            self._config(self.status_label, text="🔴 RECORDING")
+            self._config(self.pause_btn, text="⏸️ Pause")
 
     def close(self):
-        """Close the progress window."""
-        self.window.destroy()
+        """Close the progress window (safe to call more than once)."""
+        if self.closed:
+            return
+        self.closed = True
+        try:
+            self.window.destroy()
+        except tk.TclError:
+            pass
 
 
 class ProcessingProgressWindow:
@@ -846,11 +868,27 @@ class RecorderApp:
         widget.bind("<Leave>", disable)
 
     def _log(self, msg: str):
-        """Update log display."""
-        self.logger.info(msg)
-        self.log_text.set(msg)
+        """Log a message and show it in the windows.
 
-        # Update progress window if open
+        Called from the recording, audio and merge threads too: the Tk updates
+        always run on the main thread, and a problem showing the message must
+        never reach the caller (it used to stop the screen capture).
+        """
+        self.logger.info(msg)
+        if threading.current_thread() is threading.main_thread():
+            self._show_log(msg)
+            return
+        try:
+            self.root.after(0, self._show_log, msg)
+        except (RuntimeError, tk.TclError):
+            pass  # the main window is closing
+
+    def _show_log(self, msg: str):
+        """Show a log message in the main and recording windows (main thread)."""
+        try:
+            self.log_text.set(msg)
+        except tk.TclError:
+            pass
         if self.progress_window:
             self.progress_window.update_info(msg)
 
