@@ -776,6 +776,18 @@ class RecorderApp:
             self.toggle_sources_btn.config(text="Hide Sources")
         self._refit_window()
 
+    def _set_on_top(self, on_top: bool):
+        """Keep the main window above other windows (while recording/saving)."""
+        try:
+            self.root.attributes("-topmost", on_top)
+        except tk.TclError:
+            pass
+
+    def _message(self, show, title: str, text: str):
+        """Show a message box (main thread); not on top, so it can't hide behind."""
+        self._set_on_top(False)
+        show(title, text)
+
     def _refit_window(self):
         """Grow or shrink the window to fit, keeping it where it is."""
         self.root.update_idletasks()
@@ -1105,9 +1117,11 @@ class RecorderApp:
         self.stop_btn.config(state=tk.NORMAL)
         self.cancel_btn.config(state=tk.NORMAL)
 
-        # Start the timer and show it in the main window
+        # Start the timer and show it in the main window, kept on top of
+        # other windows until the recording is saved
         self.recording_timer.start()
         self.recording_panel.show_recording()
+        self._set_on_top(True)
 
         self._log("Recording started...")
         self._watch_frames = -1
@@ -1256,8 +1270,7 @@ class RecorderApp:
 
                 self.logger.error(f"Stop recording traceback: {traceback.format_exc()}")
                 self.root.after(
-                    0,
-                    lambda: messagebox.showerror("Error", error_msg),
+                    0, self._message, messagebox.showerror, "Error", error_msg
                 )
             finally:
                 # Always schedule UI cleanup on main thread, regardless of success or failure
@@ -1335,8 +1348,7 @@ class RecorderApp:
                 error_msg = f"Error cancelling recording: {e}"
                 self.logger.error(error_msg)
                 self.root.after(
-                    0,
-                    lambda: messagebox.showerror("Error", error_msg),
+                    0, self._message, messagebox.showerror, "Error", error_msg
                 )
             finally:
                 # Always schedule UI cleanup on main thread
@@ -1401,7 +1413,9 @@ class RecorderApp:
         if audio_out:
             message += f"\nSound: {audio_out}"
         message += "\n\nPlease report this with \"Report a problem\"."
-        self.root.after(0, lambda: messagebox.showwarning("Recording saved", message))
+        self.root.after(
+            0, self._message, messagebox.showwarning, "Recording saved", message
+        )
         return video_out
 
     def _save_sound_only(self, video_file: str, final_output: str) -> str | None:
@@ -1420,7 +1434,9 @@ class RecorderApp:
         if audio_out:
             message += f"\n\nThe sound was saved as:\n{audio_out}"
         message += "\n\nPlease report this with \"Report a problem\"."
-        self.root.after(0, lambda: messagebox.showerror("No picture recorded", message))
+        self.root.after(
+            0, self._message, messagebox.showerror, "No picture recorded", message
+        )
         return audio_out
 
     def _process_output(self, video_file: str) -> str | None:
@@ -1592,6 +1608,7 @@ class RecorderApp:
         self.stop_btn.config(state=tk.DISABLED, text="⏹️ Stop Recording")
         self.cancel_btn.config(state=tk.DISABLED, text="❌ Cancel")
         self.recording_panel.hide()
+        self._set_on_top(False)
 
         # Reset timer
         self.recording_timer.reset()

@@ -58,6 +58,12 @@ class Stub:
     def _watch_capture(self):
         RecorderApp._watch_capture(self)
 
+    def _set_on_top(self, on_top):
+        RecorderApp._set_on_top(self, on_top)
+
+    def _message(self, show, title, text):
+        RecorderApp._message(self, show, title, text)
+
 
 def pump(root, seconds):
     end = time.monotonic() + seconds
@@ -188,8 +194,26 @@ def single_window_test():
     idle_height = root.winfo_height()
     record("panel hidden when not recording", not shown(panel.frame))
 
+    # What the app asked for: reading -topmost back needs a window manager
+    # to confirm it, and the test display has none.
+    requested = {"on_top": False}
+    real_attributes = root.attributes
+
+    def spy_attributes(*args):
+        if len(args) == 2 and args[0] == "-topmost":
+            requested["on_top"] = bool(args[1])
+        return real_attributes(*args)
+
+    root.attributes = spy_attributes
+
+    def on_top():
+        return requested["on_top"]
+
+    record("not kept on top when idle", not on_top())
     panel.show_recording()
+    app._set_on_top(True)  # as _begin_recording does
     pump(root, 1.3)
+    record("kept on top while recording", on_top())
     record("recording shows the timer in the main window",
            shown(panel.frame) and shown(panel.time_label)
            and panel.time_label.cget("text") == "00:00:01" and not toplevels(),
@@ -226,8 +250,15 @@ def single_window_test():
            and panel.percentage_label.cget("text") == "42.0%" and not toplevels(),
            f"{panel.percentage_label.cget('text')!r}, extra windows: {len(toplevels())}")
 
-    panel.hide()
+    record("still on top while saving", on_top())
+    shown_on_top = []
+    app._message(lambda title, text: shown_on_top.append(on_top()), "t", "m")
+    record("message boxes aren't covered by the window", shown_on_top == [False],
+           f"on top when shown: {shown_on_top}")
+    app._set_on_top(True)
+    app._cleanup_recording()
     pump(root, 0.3)
+    record("not on top after the recording is done", not on_top())
     record("panel hidden and window shrinks back after saving",
            not shown(panel.frame) and root.winfo_height() == idle_height,
            f"height {root.winfo_height()} (idle {idle_height})")
