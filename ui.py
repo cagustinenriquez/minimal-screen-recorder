@@ -31,189 +31,120 @@ from video import (
 )
 
 
-class ProgressWindow:
-    """Separate window showing recording progress."""
+class RecordingPanel:
+    """Recording and saving status, shown inside the main window.
 
-    def __init__(self, parent, timer: RecordingTimer):
-        self.parent = parent
+    Hidden when idle. While recording: status and a running timer. While
+    saving: a progress bar with the percentage. Main thread only.
+    """
+
+    BG = "#262626"
+
+    def __init__(self, parent, timer: RecordingTimer, on_resize=None):
         self.timer = timer
-        self.window = tk.Toplevel(parent)
-        self.window.title("Recording Progress")
-        self.window.geometry("300x200")
-        self.window.configure(bg="#1e1e1e")
-        self.window.resizable(False, False)
+        self.on_resize = on_resize or (lambda: None)
+        self.visible = False
+        self.saving = False
+        self._tick_id = None
 
-        # Make window stay on top
-        self.window.attributes("-topmost", True)
-
-        # Closed with the title-bar X: the recording goes on, the window's
-        # widgets are gone, so every later update must be skipped.
-        self.closed = False
-        self.window.protocol("WM_DELETE_WINDOW", self.close)
-
-        self._setup_ui()
-        self._update_progress()
-
-    def _setup_ui(self):
-        """Set up the progress window UI."""
-        style = {"bg": "#1e1e1e", "fg": "#ffffff"}
-
-        # Status label
-        self.status_label = tk.Label(
-            self.window, text="🔴 RECORDING", font=("Arial", 12), **style
-        )
-        self.status_label.pack(pady=10)
-
-        # Time label
+        style = {"bg": self.BG, "fg": "#ffffff"}
+        self.frame = tk.Frame(parent, bg=self.BG, padx=12, pady=8)
+        self.status_label = tk.Label(self.frame, text="", font=("Arial", 12), **style)
+        self.status_label.pack()
         self.time_label = tk.Label(
-            self.window, text="00:00:00", font=("Arial", 20, "bold"), **style
+            self.frame, text="00:00:00", font=("Arial", 20, "bold"), **style
         )
-        self.time_label.pack(pady=10)
-
-        # Progress info
-        self.info_label = tk.Label(self.window, text="", font=("Arial", 10), **style)
-        self.info_label.pack(pady=5)
-
-        # Control buttons
-        button_frame = tk.Frame(self.window, bg="#1e1e1e")
-        button_frame.pack(pady=10)
-
-        btn_style = {"bg": "#3a3a3a", "fg": "white", "activebackground": "#5a5a5a"}
-
-        self.pause_btn = tk.Button(button_frame, text="⏸️ Pause", **btn_style)
-        self.pause_btn.pack(side=tk.LEFT, padx=5)
-
-        self.stop_btn = tk.Button(button_frame, text="⏹️ Stop", **btn_style)
-        self.stop_btn.pack(side=tk.LEFT, padx=5)
-
-        self.cancel_btn = tk.Button(button_frame, text="❌ Cancel", **btn_style)
-        self.cancel_btn.pack(side=tk.LEFT, padx=5)
-
-    def _update_progress(self):
-        """Update progress display."""
-        if self.closed:
-            return
-        if self.timer.is_running:
-            elapsed = self.timer.get_formatted_elapsed()
-            self.time_label.config(text=elapsed)
-
-            # Schedule next update
-            self.window.after(1000, self._update_progress)
-
-    def _config(self, widget, **options):
-        """Change a widget unless the window is gone (closed by the user)."""
-        if self.closed:
-            return
-        try:
-            widget.config(**options)
-        except tk.TclError:
-            self.closed = True
-
-    def update_info(self, text: str):
-        """Update the info label."""
-        self._config(self.info_label, text=text)
-
-    def show_capture_warning(self, text: str | None):
-        """Show (or clear, with None) a warning that the screen isn't captured."""
-        if text:
-            self._config(self.status_label, text="⚠️ NO PICTURE", fg="#ff6b6b")
-            self._config(self.info_label, text=text, fg="#ff6b6b", wraplength=280)
-        else:
-            self._config(self.status_label, text="🔴 RECORDING", fg="#ffffff")
-            self._config(self.info_label, text="", fg="#ffffff")
-
-    def set_paused(self, paused: bool):
-        """Update UI for pause state."""
-        if paused:
-            self._config(self.status_label, text="⏸️ PAUSED")
-            self._config(self.pause_btn, text="▶️ Resume")
-        else:
-            self._config(self.status_label, text="🔴 RECORDING")
-            self._config(self.pause_btn, text="⏸️ Pause")
-
-    def close(self):
-        """Close the progress window (safe to call more than once)."""
-        if self.closed:
-            return
-        self.closed = True
-        try:
-            self.window.destroy()
-        except tk.TclError:
-            pass
-
-
-class ProcessingProgressWindow:
-    """Separate window showing video processing progress."""
-
-    def __init__(self, parent):
-        self.parent = parent
-        self.window = tk.Toplevel(parent)
-        self.window.title("Processing Video...")
-        self.window.geometry("400x150")
-        self.window.configure(bg="#1e1e1e")
-        self.window.resizable(False, False)
-
-        # Make window stay on top and modal
-        self.window.attributes("-topmost", True)
-        self.window.transient(parent)
-        self.window.grab_set()
-
-        # Center the window
-        self.window.update_idletasks()
-        x = (parent.winfo_x() + parent.winfo_width() // 2) - (
-            self.window.winfo_width() // 2
-        )
-        y = (parent.winfo_y() + parent.winfo_height() // 2) - (
-            self.window.winfo_height() // 2
-        )
-        self.window.geometry(f"+{x}+{y}")
-
-        self._setup_ui()
-
-    def _setup_ui(self):
-        """Set up the processing progress window UI."""
-        style = {"bg": "#1e1e1e", "fg": "#ffffff"}
-
-        # Status label
-        self.status_label = tk.Label(
-            self.window, text="🎬 Processing Video...", font=("Arial", 12), **style
-        )
-        self.status_label.pack(pady=10)
-
-        # Progress bar
+        self.time_label.pack()
         self.progress_var = tk.DoubleVar()
         self.progress_bar = ttk.Progressbar(
-            self.window,
-            variable=self.progress_var,
-            maximum=100,
-            length=350,
+            self.frame, variable=self.progress_var, maximum=100, length=300,
             mode="determinate",
         )
-        self.progress_bar.pack(pady=10)
-
-        # Progress percentage label
-        self.percentage_label = tk.Label(
-            self.window, text="0%", font=("Arial", 10), **style
-        )
-        self.percentage_label.pack(pady=5)
-
-        # Progress info
+        self.percentage_label = tk.Label(self.frame, text="0%", font=("Arial", 10), **style)
         self.info_label = tk.Label(
-            self.window, text="Merging audio and video...", font=("Arial", 9), **style
+            self.frame, text="", font=("Arial", 9), wraplength=340, **style
         )
-        self.info_label.pack(pady=5)
+        self.info_label.pack()
+
+    def show_recording(self):
+        """Switch to the recording view (status and timer) and show it."""
+        self.saving = False
+        self.progress_bar.pack_forget()
+        self.percentage_label.pack_forget()
+        self.time_label.pack(before=self.info_label)
+        self.time_label.config(text="00:00:00")
+        self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
+        self.info_label.config(text="", fg="#ffffff")
+        self._show()
+        self._tick()
+
+    def show_saving(self):
+        """Switch to the saving view (progress bar) and show it."""
+        self.saving = True
+        self._stop_tick()
+        self.time_label.pack_forget()
+        self.progress_var.set(0)
+        self.percentage_label.config(text="0%")
+        self.progress_bar.pack(before=self.info_label, pady=(6, 2))
+        self.percentage_label.pack(before=self.info_label)
+        self.status_label.config(text="🎬 Saving recording...", fg="#ffffff")
+        self.info_label.config(text="Merging audio and video...", fg="#ffffff")
+        self._show()
 
     def update_progress(self, percentage: float, info: str = ""):
-        """Update progress bar and info."""
+        """Update the saving progress."""
         self.progress_var.set(percentage)
         self.percentage_label.config(text=f"{percentage:.1f}%")
         if info:
             self.info_label.config(text=info)
-        self.window.update_idletasks()
 
-    def close(self):
-        """Close the processing window."""
-        self.window.destroy()
+    def show_capture_warning(self, text: str | None):
+        """Show (or clear, with None) a warning that the screen isn't captured."""
+        if text:
+            self.status_label.config(text="⚠️ NO PICTURE", fg="#ff6b6b")
+            self.info_label.config(text=text, fg="#ff6b6b")
+        else:
+            self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
+            self.info_label.config(text="", fg="#ffffff")
+
+    def set_paused(self, paused: bool):
+        """Update the status for pause/resume."""
+        self.status_label.config(text="⏸️ PAUSED" if paused else "🔴 RECORDING")
+
+    def hide(self):
+        """Hide the panel (recording finished or cancelled)."""
+        self._stop_tick()
+        self.saving = False
+        if self.visible:
+            self.visible = False
+            self.frame.grid_remove()
+            self.on_resize()
+
+    def _show(self):
+        # Refit every time: the recording and saving views differ in height
+        self.visible = True
+        self.frame.grid()
+        self.on_resize()
+
+    def _tick(self):
+        """Refresh the timer twice a second while recording."""
+        self._tick_id = None
+        if not self.visible or self.saving:
+            return
+        try:
+            if self.timer.is_running:  # stopped: keep showing the final time
+                self.time_label.config(text=self.timer.get_formatted_elapsed())
+            self._tick_id = self.frame.after(500, self._tick)
+        except tk.TclError:
+            pass  # the app is closing
+
+    def _stop_tick(self):
+        if self._tick_id is not None:
+            try:
+                self.frame.after_cancel(self._tick_id)
+            except tk.TclError:
+                pass
+            self._tick_id = None
 
 
 class SettingsWindow:
@@ -537,8 +468,6 @@ class RecorderApp:
         self.recording_timer = RecordingTimer()
 
         # UI components
-        self.progress_window: ProgressWindow | None = None
-        self.processing_window: ProcessingProgressWindow | None = None
         self.app_checkboxes: dict[str, tk.BooleanVar] = {}
         self.log_text = tk.StringVar(value="Ready")
 
@@ -708,6 +637,16 @@ class RecorderApp:
         self.status_label.grid(row=row, column=0, columnspan=3, sticky="w", pady=15)
         row += 1
 
+        # Recording/saving status (timer, progress), shown only when in use
+        self.recording_panel = RecordingPanel(
+            main_frame, self.recording_timer, on_resize=self._refit_window
+        )
+        self.recording_panel.frame.grid(
+            row=row, column=0, columnspan=3, sticky="ew", pady=(0, 10)
+        )
+        self.recording_panel.frame.grid_remove()
+        row += 1
+
         # Control buttons: recording controls on one row, the rest below
         buttons_frame = tk.Frame(main_frame, bg="#1e1e1e")
         buttons_frame.grid(row=row, column=0, columnspan=3, pady=(10, 5))
@@ -768,12 +707,6 @@ class RecorderApp:
         self.open_file_btn.pack(side=tk.LEFT, padx=5)
 
         row += 1
-
-        # Progress bar (initially hidden)
-        self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(
-            main_frame, variable=self.progress_var, mode="indeterminate"
-        )
 
         # Keyboard shortcuts help
         help_text = "Shortcuts: F1=Start/Stop, F2=Pause, F3=Settings, F4=Open Recording, F5=Cancel, Esc=Stop"
@@ -841,7 +774,10 @@ class RecorderApp:
             self.sources_box.grid()
             self.sources_visible.set(True)
             self.toggle_sources_btn.config(text="Hide Sources")
-        # Grow or shrink the window to fit, keeping it where it is
+        self._refit_window()
+
+    def _refit_window(self):
+        """Grow or shrink the window to fit, keeping it where it is."""
         self.root.update_idletasks()
         x, y = self.root.winfo_x(), self.root.winfo_y()
         self._fit_window()
@@ -887,13 +823,11 @@ class RecorderApp:
             pass  # the main window is closing
 
     def _show_log(self, msg: str):
-        """Show a log message in the main and recording windows (main thread)."""
+        """Show a log message in the status line (main thread)."""
         try:
             self.log_text.set(msg)
         except tk.TclError:
             pass
-        if self.progress_window:
-            self.progress_window.update_info(msg)
 
     def toggle_recording(self):
         """Toggle recording state."""
@@ -928,8 +862,7 @@ class RecorderApp:
                 self.pause_btn.config(text="⏸️ Pause")
                 self._log("Recording resumed")
 
-            if self.progress_window:
-                self.progress_window.set_paused(self.recorder.paused)
+            self.recording_panel.set_paused(self.recorder.paused)
 
     def start_recording(self):
         """Start recording with enhanced error handling."""
@@ -1171,15 +1104,10 @@ class RecorderApp:
         self.pause_btn.config(state=tk.NORMAL, text="⏸️ Pause")
         self.stop_btn.config(state=tk.NORMAL)
         self.cancel_btn.config(state=tk.NORMAL)
-        self.progress_bar.grid(row=100, column=0, columnspan=3, sticky="ew", pady=5)
-        self.progress_bar.start()
 
-        # Start timer and show progress window
+        # Start the timer and show it in the main window
         self.recording_timer.start()
-        self.progress_window = ProgressWindow(self.root, self.recording_timer)
-        self.progress_window.pause_btn.config(command=self.pause_recording)
-        self.progress_window.stop_btn.config(command=self.stop_recording)
-        self.progress_window.cancel_btn.config(command=self.cancel_recording)
+        self.recording_panel.show_recording()
 
         self._log("Recording started...")
         self._watch_frames = -1
@@ -1199,8 +1127,8 @@ class RecorderApp:
         import time
 
         rec = self.recorder
-        window = self.progress_window
-        if not rec or not rec.recording or window is None:
+        panel = self.recording_panel
+        if not rec or not rec.recording or not panel.visible or panel.saving:
             return
         now = time.monotonic()
         frames = rec.frames_recorded
@@ -1210,10 +1138,7 @@ class RecorderApp:
             if self._capture_warned and not rec.paused:
                 self._capture_warned = False
                 self._log("Screen capture is working again")
-                try:
-                    window.show_capture_warning(None)
-                except tk.TclError:
-                    pass
+                panel.show_capture_warning(None)
         elif (
             not self._capture_warned
             and now - self._watch_since >= self.CAPTURE_STALL_SECONDS
@@ -1221,13 +1146,10 @@ class RecorderApp:
             self._capture_warned = True
             reason = rec.capture_error or "no new frames"
             self._log(f"WARNING: screen isn't being captured ({reason})")
-            try:
-                window.show_capture_warning(
-                    "The screen isn't being recorded. "
-                    "Stop and start a new recording."
-                )
-            except tk.TclError:
-                pass
+            panel.show_capture_warning(
+                "The screen isn't being recorded. "
+                "Stop and start a new recording."
+            )
         self.root.after(2000, self._watch_capture)
 
     def stop_recording(self):
@@ -1503,22 +1425,25 @@ class RecorderApp:
 
     def _process_output(self, video_file: str) -> str | None:
         """Process the recorded output (merge audio/video, cleanup)."""
-        # Show processing progress window
-        self.processing_window = ProcessingProgressWindow(self.root)
+        # Show the saving progress in the main window (this runs on the
+        # stop thread, so the Tk calls go through the main thread)
+        panel = self.recording_panel
+
+        def on_main_thread(fn, *args):
+            try:
+                self.root.after(0, fn, *args)
+            except (RuntimeError, tk.TclError):
+                pass  # the app is closing; the merge carries on
+
+        def _update(percentage: float, info: str):
+            if panel.saving:
+                panel.update_progress(percentage, info)
 
         def progress_callback(percentage: float, info: str):
             """Update processing progress (called from the merge thread)."""
+            on_main_thread(_update, percentage, info)
 
-            def _update():
-                window = self.processing_window
-                if window is None:
-                    return
-                try:
-                    window.update_progress(percentage, info)
-                except tk.TclError:
-                    pass  # window already closed; the merge carries on
-
-            self.root.after(0, _update)
+        on_main_thread(panel.show_saving)
 
         try:
             if self.config.auto_increment_filename:
@@ -1639,10 +1564,7 @@ class RecorderApp:
 
             return None
         finally:
-            # Close processing window
-            if self.processing_window:
-                self.processing_window.close()
-                self.processing_window = None
+            on_main_thread(panel.hide)
 
     def _cleanup_recording(self):
         """Clean up recording state."""
@@ -1669,20 +1591,7 @@ class RecorderApp:
         self.pause_btn.config(state=tk.DISABLED, text="⏸️ Pause")
         self.stop_btn.config(state=tk.DISABLED, text="⏹️ Stop Recording")
         self.cancel_btn.config(state=tk.DISABLED, text="❌ Cancel")
-        self.progress_bar.stop()
-        self.progress_bar.grid_remove()
-
-        # Close progress window
-        if self.progress_window:
-            self.progress_window.close()
-            self.progress_window = None
-            self.logger.info("Progress window closed")
-
-        # Close processing window if still open
-        if self.processing_window:
-            self.processing_window.close()
-            self.processing_window = None
-            self.logger.info("Processing window closed")
+        self.recording_panel.hide()
 
         # Reset timer
         self.recording_timer.reset()
