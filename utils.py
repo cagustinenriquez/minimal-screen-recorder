@@ -166,25 +166,34 @@ class CallbackLogger:
         self.logger = logger
         self.callback = callback
 
+    def _notify(self, msg: str):
+        """Pass a message to the callback; its errors never reach the caller.
+
+        The callback updates the UI, and the callers are recording loops: a
+        UI problem must not stop a recording.
+        """
+        if not self.callback:
+            return
+        try:
+            self.callback(msg)
+        except Exception as e:  # noqa: BLE001
+            self.logger.warning(f"Log callback failed: {e}")
+
     def debug(self, msg: str):
         self.logger.debug(msg)
-        if self.callback:
-            self.callback(f"DEBUG: {msg}")
+        self._notify(f"DEBUG: {msg}")
 
     def info(self, msg: str):
         self.logger.info(msg)
-        if self.callback:
-            self.callback(msg)
+        self._notify(msg)
 
     def warning(self, msg: str):
         self.logger.warning(msg)
-        if self.callback:
-            self.callback(f"WARNING: {msg}")
+        self._notify(f"WARNING: {msg}")
 
     def error(self, msg: str):
         self.logger.error(msg)
-        if self.callback:
-            self.callback(f"ERROR: {msg}")
+        self._notify(f"ERROR: {msg}")
 
 
 def check_dependencies() -> dict[str, bool]:
