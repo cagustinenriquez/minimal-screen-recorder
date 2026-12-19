@@ -189,9 +189,15 @@ class SaveJob:
     audio_lead_s: float
     frames_recorded: int
     audio_wanted: bool
-    # Set for parts of a cut recording (recording_7_part2.mp4); otherwise
-    # the next free name is picked when it's saved
+    # Set for parts of a cut recording (recording_7_part2.mp4) and for a
+    # name the user chose; otherwise the next free name is picked when it's
+    # saved, in output_directory
     final_output: str | None = None
+    # Settings as they were at Start: changing them during a recording (or
+    # while it waits to be saved) applies to the next recording, not this one
+    # (None: the current settings)
+    output_format: str | None = None
+    output_directory: str | None = None
     # Runs on the save worker before saving (a part's sound is finished there)
     prepare: "Callable[[SaveJob], None] | None" = None
 
@@ -372,7 +378,8 @@ class SettingsWindow:
         # Debug mode
         self.debug_var = tk.BooleanVar()
         tk.Checkbutton(
-            self.general_frame, text="Debug Mode", variable=self.debug_var, **style
+            self.general_frame, text="Debug Mode", variable=self.debug_var,
+            selectcolor="#2e2e2e", **style,
         ).grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
         row += 1
 
@@ -382,6 +389,7 @@ class SettingsWindow:
             self.general_frame,
             text="Auto-increment filenames",
             variable=self.auto_increment_var,
+            selectcolor="#2e2e2e",
             **style,
         ).grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
         row += 1
@@ -596,6 +604,10 @@ class RecorderApp:
         # recording's base name (".../recording_7"; parts are _part1, _part2...)
         self._reserved_names: set[str] = set()
         self._split_base: str | None = None
+        # Save settings fixed at Start (see SaveJob)
+        self._save_format: str = "mp4"
+        self._save_dir: str = ""
+        self._chosen_output: str | None = None
         self._part_audio: dict = {}
         self._temp_stem = ""
         self._audio_stem = ""
@@ -1177,7 +1189,11 @@ class RecorderApp:
                     self.audio_capture = None
                     self._audio_wanted = False
 
-            # Generate output filename
+            # Generate output filename. Format and folder are fixed now: a
+            # change in Settings during this recording is for the next one.
+            self._save_format = self.config.output_format
+            self._save_dir = self.config.output_directory
+            self._chosen_output = None
             if self.config.auto_increment_filename:
                 base_name = Path(self.config.output_directory) / "recording"
                 import time
@@ -1203,11 +1219,18 @@ class RecorderApp:
                 )
                 if not temp_video:
                     return
-                temp_video = temp_video.replace(
-                    f".{self.config.output_format}", "_temp.avi"
-                )
-                # Generate unique audio filename for each recording
                 import time
+
+                chosen = Path(temp_video)
+                if chosen.suffix.lower() != f".{self._save_format}":
+                    chosen = chosen.with_name(chosen.name + f".{self._save_format}")
+                self._chosen_output = str(chosen)
+                # Never the chosen name itself: the temp files must not be
+                # mistaken for (or overwritten by) the saved recording.
+                temp_video = str(
+                    chosen.with_suffix("")
+                ) + f"_temp_{int(time.time())}_{self._session}.avi"
+                # Generate unique audio filename for each recording
 
                 # Next to the temp video, not in whatever folder the app started in
                 self.audio_file = str(
@@ -1219,16 +1242,16 @@ class RecorderApp:
             # chosen now, so parts saved while recording share one number.
             self._split_base = None
             if self.config.split_recordings:
-                ext = f".{self.config.output_format}"
-                if self.config.auto_increment_filename:
+                ext = f".{self._save_format}"
+                if self._chosen_output is None:
                     name = get_incremental_filename(
-                        base_name=str(Path(self.config.output_directory) / "recording"),
+                        base_name=str(Path(self._save_dir) / "recording"),
                         extension=ext, reserved=self._reserved_names,
                     )
                     self._split_base = name.removesuffix(ext)
                     self._reserved_names.add(self._split_base)
                 else:
-                    self._split_base = temp_video.removesuffix("_temp.avi")
+                    self._split_base = str(Path(self._chosen_output).with_suffix(""))
                 self._temp_stem = temp_video.removesuffix(".avi")
                 self._audio_stem = (self.audio_file or "").removesuffix(".wav")
                 self.recorder.split_every_frames = max(
@@ -1512,7 +1535,9 @@ class RecorderApp:
                             audio_wanted=self._audio_wanted,
                             final_output=self._split_name(
                                 self.recorder.part if self.recorder else 1, last=True
-                            ),
+                            ) or self._chosen_output,
+                            output_format=self._save_format,
+                            output_directory=self._save_dir,
                         )
                     )
                 else:
@@ -1696,18 +1721,23 @@ class RecorderApp:
             self._on_main_thread(self._show_save_progress, percentage)
 
         try:
-            if job.final_output:
-                final_output = job.final_output
-            elif self.config.auto_increment_filename:
-                final_output = get_incremental_filename(
-                    base_name=str(Path(self.config.output_directory) / "recording"),
-                    extension=f".{self.config.output_format}",
+            job.output_format = job.output_format or self.config.output_format
+            job.output_directory = job.output_directory or self.config.output_directory
+
+            def next_free_name():
+                return get_incremental_filename(
+                    base_name=str(Path(job.output_directory) / "recording"),
+                    extension=f".{job.output_format}",
                     reserved=self._reserved_names,
                 )
-            else:
-                final_output = video_file.replace(
-                    "_temp.avi", f".{self.config.output_format}"
-                )
+
+            final_output = job.final_output or next_free_name()
+            # Saving onto one of the recording's own files would destroy it.
+            inputs = {Path(f).resolve() for f in (video_file, audio_file) if f}
+            if Path(final_output).resolve() in inputs:
+                self._log(f"WARNING: save name {final_output} is a temp file; "
+                          "using the next free name")
+                final_output = next_free_name()
 
             # Check file sizes before processing
             video_size = (
@@ -1740,7 +1770,7 @@ class RecorderApp:
                     audio_file,
                     final_output,
                     video_codec="libx264"
-                    if self.config.output_format == "mp4"
+                    if job.output_format == "mp4"
                     else "copy",
                     audio_codec="aac",
                     audio_delay_ms=self.config.audio_delay_ms,
@@ -2129,7 +2159,7 @@ class RecorderApp:
         """Final name of a part of the current recording (None: not cut)."""
         if not self._split_base:
             return None
-        ext = f".{self.config.output_format}"
+        ext = f".{self._save_format}"
         if last and part == 1:
             return self._split_base + ext  # never cut: a plain recording
         return f"{self._split_base}_part{part}{ext}"
@@ -2163,6 +2193,7 @@ class RecorderApp:
             video_file=old_file, audio_file=None, audio_lead_s=0.0,
             frames_recorded=frames, audio_wanted=self._audio_wanted,
             final_output=self._split_name(n), prepare=prepare,
+            output_format=self._save_format, output_directory=self._save_dir,
         ), what=f"Part {n}")
         self._on_main_thread(self.recording_panel.set_part, n + 1)
 

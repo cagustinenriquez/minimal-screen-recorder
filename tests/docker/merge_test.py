@@ -91,6 +91,20 @@ def main():
 
 
 
+def same_file_test():
+    tmp = tempfile.mkdtemp()
+    video = os.path.join(tmp, "rec_temp.avi")
+    audio = os.path.join(tmp, "a.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=320x240:rate=20:duration=2", "-c:v", "mpeg4",
+                    "-vtag", "XVID", video], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=duration=2", audio], check=True)
+    ok = merge_audio_video(video, audio, video, video_codec="libx264")
+    record("output same as input: refused, recording kept",
+           not ok and os.path.getsize(video) > 0, f"returned {ok}")
+
+
 def config_test():
     import json
 
@@ -112,6 +126,7 @@ def config_test():
 try:
     main()
     config_test()
+    same_file_test()
 except Exception as e:  # noqa: BLE001
     record("merge test", False, str(e).strip().splitlines()[-1])
 

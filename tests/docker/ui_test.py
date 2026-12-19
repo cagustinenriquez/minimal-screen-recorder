@@ -298,8 +298,43 @@ def single_window_test():
     root.destroy()
 
 
+def ticks_visible_test():
+    """Every checkbox shows its tick (2.3.0 hand test: "Auto-increment
+    filenames" and "Debug Mode" drew a white tick on a light box, so they
+    looked unticked whatever their state)."""
+    from config import ConfigManager
+    from ui import RecorderApp, SettingsWindow
+
+    root = tk.Tk()
+    app = RecorderApp(root)
+    win = SettingsWindow(root, ConfigManager())
+
+    def luminance(widget, color):
+        r, g, b = (c / 65535 for c in widget.winfo_rgb(color))
+        return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+    def checkbuttons(widget):
+        for child in widget.winfo_children():
+            if child.winfo_class() == "Checkbutton":
+                yield child
+            yield from checkbuttons(child)
+
+    found, bad = 0, []
+    for chk in checkbuttons(root):
+        found += 1
+        tick, box = chk.cget("fg"), chk.cget("selectcolor")
+        if abs(luminance(chk, tick) - luminance(chk, box)) < 0.4:
+            bad.append(f"{chk.cget('text')!r} (tick {tick} on {box})")
+    record("every checkbox shows its tick", found >= 5 and not bad,
+           f"{found} checkboxes" + (f"; invisible: {bad}" if bad else ""))
+    win.window.destroy()
+    root.destroy()
+    del app
+
+
 try:
     main()
+    ticks_visible_test()
     closing_test()
     backup_cleanup_test()
     single_window_test()

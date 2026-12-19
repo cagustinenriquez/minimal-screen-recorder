@@ -693,6 +693,12 @@ def merge_audio_video(
     logger = logging.getLogger(__name__)
     callback_logger = CallbackLogger(logger, log_callback)
 
+    # Writing onto an input would fail, and cleaning up the failed output
+    # would then delete the recording itself.
+    if Path(output_path).resolve() in {Path(video_path).resolve(), Path(audio_path).resolve()}:
+        callback_logger.error(f"✗ Output {output_path} is one of the inputs; not merging")
+        return False
+
     def safe_progress(percentage: float, info: str) -> None:
         # A problem showing progress (e.g. the window was closed) must never
         # stop the merge itself.
