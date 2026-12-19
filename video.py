@@ -114,6 +114,16 @@ class ScreenRecorder:
         self.capture_error: str | None = None
         self._source = None  # capture opened ahead of time by open_capture()
 
+        # Auto-cut: after this many frames, continue in a new file. on_split
+        # (wall time of the cut) returns the new file's path and splits the
+        # audio; on_part_done(old file, its frames, its first frame's wall
+        # time) gets the finished part. Both run on the recording thread.
+        self.split_every_frames: int | None = None
+        self.on_split: Callable[[float], str | None] | None = None
+        self.on_part_done: Callable[[str, int, float | None], None] | None = None
+        self.part = 1
+        self.part_frames = 0
+
         # Set up logging
         self.logger = logging.getLogger(__name__)
         self.callback_logger = CallbackLogger(self.logger, log_callback)
@@ -265,8 +275,17 @@ class ScreenRecorder:
                         if video_writer and video_writer.isOpened():
                             due = int((now - clock_start) / frame_delay) + 1
                             copies = due - self.frames_recorded
-                            for _ in range(copies):
+                            for i in range(max(copies, 0)):
+                                if (self.split_every_frames
+                                        and self.part_frames >= self.split_every_frames):
+                                    # Slot N starts at clock_start + N / fps
+                                    slot = self.frames_recorded + i
+                                    video_writer = self._cut(
+                                        video_writer, screen_size,
+                                        clock_start + slot * frame_delay,
+                                    )
                                 video_writer.write(frame)
+                                self.part_frames += 1
                             if copies > 1:
                                 # Slots we couldn't capture in time
                                 self.frames_dropped += copies - 1
@@ -360,6 +379,37 @@ class ScreenRecorder:
                 f"{self.frames_dropped} dropped, {total_time:.1f}s ==="
             )
 
+    def _cut(self, writer, screen_size, slot_monotonic: float):
+        """Auto-cut: continue in a new file from this frame slot on.
+
+        Never stops the recording: if anything fails, it carries on in the
+        current file and doesn't try to cut again.
+        """
+        at = slot_monotonic + (time.time() - time.monotonic())  # wall time
+        try:
+            new_file = self.on_split(at) if self.on_split else None
+            if not new_file:
+                raise VideoCaptureError("no file for the next part")
+            new_writer = self._create_video_writer(new_file, screen_size)
+        except Exception as e:  # noqa: BLE001
+            self.callback_logger.error(f"Couldn't start a new part ({e}); not cutting")
+            self.split_every_frames = None
+            return writer
+        old_file, frames, first = self.output_file, self.part_frames, self.first_frame_time
+        writer.release()
+        self.video_writer = new_writer
+        self.output_file = new_file
+        self.first_frame_time = at
+        self.part_frames = 0
+        self.part += 1
+        self.callback_logger.info(f"Part {self.part - 1} done ({frames} frames); part {self.part} started")
+        if self.on_part_done:
+            try:
+                self.on_part_done(old_file, frames, first)
+            except Exception as e:  # noqa: BLE001
+                self.callback_logger.error(f"Handing over a finished part failed: {e}")
+        return new_writer
+
     def _make_source(self):
         if is_wayland_session():
             self.callback_logger.info(
@@ -402,6 +452,8 @@ class ScreenRecorder:
         self.frames_recorded = 0
         self.frames_dropped = 0
         self.capture_error = None
+        self.part = 1
+        self.part_frames = 0
         self.start_time = time.time()
         # Wall-clock time of the first captured frame (set by the loop)
         self.first_frame_time: float | None = None
@@ -557,6 +609,57 @@ def _low_priority(cmd: list[str]) -> list[str]:
     captured: the capture must get the CPU first or it drops frames.
     """
     return ["nice", "-n", "10", *cmd] if shutil.which("nice") else cmd
+
+
+def measure_save_speed(width: int, height: int, fps: float, seconds: float = 4.0) -> float:
+    """How fast this computer saves video: seconds of video per second.
+
+    Encodes a test clip the way saving does (XviD as recorded -> H.264, at
+    low priority). Test pictures change more than a typical screen, so this
+    errs on the slow side.
+    """
+    import tempfile
+
+    width, height = max(2, width - width % 2), max(2, height - height % 2)
+    with tempfile.TemporaryDirectory() as tmp:
+        src = str(Path(tmp, "bench.avi"))
+        subprocess.run(
+            ["ffmpeg", "-y", "-nostdin", "-nostats", "-loglevel", "error", "-f", "lavfi",
+             "-i", f"testsrc2=size={width}x{height}:rate={fps}:duration={seconds}",
+             "-c:v", "mpeg4", "-vtag", "XVID", "-q:v", "3", src],
+            check=True, capture_output=True, timeout=300,
+        )
+        start = time.monotonic()
+        subprocess.run(
+            _low_priority(["ffmpeg", "-y", "-nostdin", "-nostats", "-loglevel", "error",
+                           "-i", src, "-c:v", "libx264", "-f", "null", "-"]),
+            check=True, capture_output=True, timeout=600,
+        )
+        return seconds / max(time.monotonic() - start, 1e-3)
+
+
+def suggest_split_minutes(speed: float) -> tuple[int | None, str]:
+    """Suggested part length (minutes) for a save speed from measure_save_speed.
+
+    While recording, saving gets about half the computer, so parts are
+    sized for the last one to be ready about 2 minutes after Stop. None if
+    saving can't keep up with recording at all.
+    """
+    while_recording = speed / 2
+    per_minute = 60 / speed
+    if while_recording < 1:
+        return None, (
+            f"This computer saves 1 min of video in about {per_minute:.0f} s, "
+            "slower than recording while it's busy: parts would pile up. "
+            "Try a lower FPS."
+        )
+    minutes = min(30, max(5, round(while_recording * 2 / 5) * 5))
+    ready = minutes / while_recording
+    return minutes, (
+        f"This computer saves 1 min of video in about {per_minute:.0f} s. "
+        f"Suggested: {minutes} min (the last part is ready about "
+        f"{max(1, round(ready))} min after Stop)."
+    )
 
 
 def merge_audio_video(

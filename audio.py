@@ -72,6 +72,26 @@ def list_microphones() -> list[tuple[str, str]]:
     return mics
 
 
+class _Split:
+    """A request to continue a recording in a new file from a given moment.
+
+    The writer thread carries it out; done is set once the old file is
+    closed. split is False if the stream ended first (old file has it all).
+    """
+
+    def __init__(self, at: float, new_file: str):
+        self.at = at  # wall-clock time (time.time()) of the cut
+        self.new_file = new_file
+        self.old_file: str | None = None
+        self.old_start: float | None = None  # wall time of the old file's start
+        self.split = False
+        self.done = threading.Event()
+
+    def finish(self, old_file: str | None, old_start: float | None, split: bool):
+        self.old_file, self.old_start, self.split = old_file, old_start, split
+        self.done.set()
+
+
 class _ParecStream:
     """Records one PulseAudio/PipeWire source to a WAV file with parec.
 
@@ -84,6 +104,9 @@ class _ParecStream:
     # before writing so the part recorded after it vanished can be dropped.
     WATCH_INTERVAL = 0.2
     HOLD_BACK = 0.5
+    # Audio is written this late, so a split (auto-cut) asked for a moment
+    # after the cut still lands on the exact sample.
+    SPLIT_HOLD = 1.0
 
     def __init__(self, device: str, output_file: str, sample_rate: int,
                  channels: int, logger: CallbackLogger, watch: bool = False):
@@ -102,6 +125,11 @@ class _ParecStream:
         # speaker monitor and would record the app sound a second time.
         self.watch = watch
         self.lost = False
+        # Auto-cut: pending splits, and where (in samples read) the current
+        # file starts
+        self._splits: deque[_Split] = deque()
+        self._splits_lock = threading.Lock()
+        self._file_start_index = 0
 
     def start(self, wait: float = 5.0) -> None:
         cmd = [
@@ -114,10 +142,7 @@ class _ParecStream:
             "--latency-msec=20",
         ]
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        wav = wave.open(self.output_file, "wb")
-        wav.setnchannels(self.channels)
-        wav.setsampwidth(2)
-        wav.setframerate(self.sample_rate)
+        wav = self._open_wav(self.output_file)
         self._writer = threading.Thread(
             target=self._write_audio, args=(proc, wav), daemon=True
         )
@@ -138,6 +163,34 @@ class _ParecStream:
         if self.start_time is None and wait > 0:
             self.log.warning(f"No audio data yet from {self.device} after {wait:.0f} s")
 
+    @property
+    def file_start_time(self) -> float | None:
+        """Wall-clock time of the first sample of the current file."""
+        if self.start_time is None:
+            return None
+        return self.start_time + self._file_start_index / self.sample_rate
+
+    def split_at(self, at: float, new_file: str) -> _Split:
+        """Continue in new_file from wall-clock time `at` (auto-cut).
+
+        Lands on the exact sample if `at` is at most SPLIT_HOLD seconds ago.
+        """
+        request = _Split(at, new_file)
+        with self._splits_lock:
+            alive = self._writer is not None and self._writer.is_alive()
+            if alive:
+                self._splits.append(request)
+        if not alive:
+            request.finish(self.output_file, self.file_start_time, False)
+        return request
+
+    def _open_wav(self, path: str) -> "wave.Wave_write":
+        wav = wave.open(path, "wb")
+        wav.setnchannels(self.channels)
+        wav.setsampwidth(2)
+        wav.setframerate(self.sample_rate)
+        return wav
+
     def _write_audio(self, proc: subprocess.Popen, wav: "wave.Wave_write") -> None:
         """Copy parec's audio into the WAV file until parec exits.
 
@@ -146,17 +199,46 @@ class _ParecStream:
         have arrived before it was recorded); the smallest one over the
         first second is the closest estimate. While paused, audio is read
         and thrown away.
+
+        Audio is held back before writing (HOLD_BACK for watched devices,
+        SPLIT_HOLD always), in chunks that know their sample index, so a
+        split lands exactly and the tail after a device vanished can be
+        dropped.
         """
         bytes_per_frame = 2 * self.channels
         frames_read = 0
         pending = b""
-        # Watched devices: keep the newest HOLD_BACK seconds unwritten, so
-        # they can be dropped if the device turns out to have vanished.
-        hold_bytes = (
-            int(self.HOLD_BACK * self.sample_rate) * bytes_per_frame if self.watch else 0
+        hold_frames = int(
+            max(self.SPLIT_HOLD, self.HOLD_BACK if self.watch else 0) * self.sample_rate
         )
-        held = bytearray()
+        held: deque[list] = deque()  # [first sample index, bytes, keep]
+        held_frames = 0
         fd = proc.stdout.fileno()
+
+        def write_chunk(chunk):
+            if chunk[2] and chunk[1]:
+                wav.writeframes(chunk[1])
+
+        def do_split(request: _Split):
+            nonlocal wav
+            cut = round((request.at - self.start_time) * self.sample_rate)
+            oldest = held[0][0] if held else frames_read
+            cut = min(max(cut, oldest, self._file_start_index), frames_read)
+            # Everything before the cut goes to the old file
+            while held and held[0][0] + len(held[0][1]) // bytes_per_frame <= cut:
+                write_chunk(held.popleft())
+            if held and held[0][0] < cut:
+                first = held[0]
+                n = (cut - first[0]) * bytes_per_frame
+                write_chunk([first[0], first[1][:n], first[2]])
+                first[0], first[1] = cut, first[1][n:]
+            old_file, old_start = self.output_file, self.file_start_time
+            wav.close()
+            wav = self._open_wav(request.new_file)
+            self.output_file = request.new_file
+            self._file_start_index = cut
+            request.finish(old_file, old_start, True)
+
         try:
             while True:
                 data = os.read(fd, 65536)
@@ -166,24 +248,45 @@ class _ParecStream:
                 data = pending + data
                 usable = len(data) - len(data) % bytes_per_frame
                 data, pending = data[:usable], data[usable:]
+                first_index = frames_read
                 frames_read += usable // bytes_per_frame
                 if frames_read <= self.sample_rate:  # first second
                     estimate = now - frames_read / self.sample_rate
                     if self.start_time is None or estimate < self.start_time:
                         self.start_time = estimate
-                if self.paused or self.lost:
+                held.append([first_index, data, not (self.paused or self.lost)])
+                held_frames += usable // bytes_per_frame
+                with self._splits_lock:
+                    # Split once the audio has reached the cut
+                    due = [r for r in self._splits
+                           if self.start_time is not None
+                           and round((r.at - self.start_time) * self.sample_rate)
+                           <= frames_read]
+                    for r in due:
+                        self._splits.remove(r)
+                for request in due:
+                    do_split(request)
+                held_frames = sum(len(c[1]) for c in held) // bytes_per_frame
+                while held and held_frames - len(held[0][1]) // bytes_per_frame >= hold_frames:
+                    chunk = held.popleft()
+                    held_frames -= len(chunk[1]) // bytes_per_frame
+                    write_chunk(chunk)
+            # Stream ended: write what's held, minus the tail recorded after
+            # a device vanished
+            drop_from = frames_read - int(self.HOLD_BACK * self.sample_rate)
+            for chunk in held:
+                if self.lost and chunk[0] >= drop_from:
                     continue
-                held += data
-                if len(held) > hold_bytes:
-                    cut = len(held) - hold_bytes
-                    wav.writeframes(bytes(held[:cut]))
-                    del held[:cut]
-            if held and not self.lost:
-                wav.writeframes(bytes(held))
+                write_chunk(chunk)
         except Exception as e:
             self.log.error(f"Audio writing failed: {e}")
         finally:
             wav.close()
+            with self._splits_lock:
+                left = list(self._splits)
+                self._splits.clear()
+            for request in left:
+                request.finish(self.output_file, self.file_start_time, False)
 
     def _watch_device(self, proc: subprocess.Popen) -> None:
         """Stop recording if the device disappears (e.g. USB unplugged)."""
@@ -228,6 +331,88 @@ class _ParecStream:
         finally:
             self.proc = None
             self.paused = False
+
+
+def mix_microphone(app_file: str, app_start: float | None, mic_file: str,
+                   mic_start: float | None, log: CallbackLogger) -> bool:
+    """Mix a mic recording into the app recording, lined up in time.
+
+    On success app_file has both and mic_file is removed. If mixing fails
+    the mic recording is kept so nothing is lost.
+    """
+    if app_start is None or mic_start is None:
+        offset = 0.0
+        log.warning("Couldn't time the app sound; mixing unaligned")
+    else:
+        offset = mic_start - app_start  # > 0: the mic started later
+    if offset >= 0.001:
+        mic_chain = f"[1:a]adelay={offset * 1000:.0f}:all=1[mic]"
+    elif offset <= -0.001:
+        mic_chain = f"[1:a]atrim=start={-offset:.3f},asetpts=PTS-STARTPTS[mic]"
+    else:
+        mic_chain = "[1:a]anull[mic]"
+    mixed = app_file.removesuffix(".wav") + "_mixed.wav"
+    cmd = [
+        "ffmpeg", "-y", "-nostdin", "-nostats", "-loglevel", "error",
+        "-i", app_file, "-i", mic_file,
+        "-filter_complex",
+        # duration=first: the app recording is the timing reference.
+        # normalize=0: keep both at their own volume instead of halving.
+        f"{mic_chain};[0:a][mic]amix=inputs=2:duration=first:"
+        "dropout_transition=0:normalize=0[out]",
+        "-map", "[out]", "-c:a", "pcm_s16le", mixed,
+    ]
+    log.info(f"Mixing in the microphone (offset {offset * 1000:.0f} ms)...")
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
+        if result.returncode != 0:
+            raise AudioCaptureError(result.stderr.strip()[-300:])
+        os.replace(mixed, app_file)
+        log.info("Microphone mixed in")
+        try:
+            os.remove(mic_file)
+        except OSError:
+            pass
+        return True
+    except Exception as e:  # noqa: BLE001
+        log.error(f"Couldn't mix in the microphone ({e}); kept it as {mic_file}")
+        try:
+            os.remove(mixed)
+        except OSError:
+            pass
+        return False
+
+
+class AudioPart:
+    """The sound of one finished part of an auto-cut recording.
+
+    finish() waits until the writer threads have closed the part's files,
+    mixes the mic in and returns (audio file, wall time of its first sample).
+    Call it from the save worker, not the recording thread.
+    """
+
+    def __init__(self, app_split: "_Split", mic_split: "_Split | None",
+                 log: CallbackLogger):
+        self.app_split = app_split
+        self.mic_split = mic_split
+        self.log = log
+
+    def finish(self, timeout: float = 30.0) -> tuple[str | None, float | None]:
+        if not self.app_split.done.wait(timeout):
+            self.log.error("The sound of a recording part wasn't finished in time")
+            return None, None
+        app_file, app_start = self.app_split.old_file, self.app_split.old_start
+        mic = self.mic_split
+        if mic is not None:
+            # A mic that sends nothing never reaches the cut: don't wait long
+            if mic.done.wait(min(timeout, 10.0)) and mic.old_file \
+                    and os.path.exists(mic.old_file) and app_file:
+                if os.path.getsize(mic.old_file) > 44:
+                    mix_microphone(app_file, app_start, mic.old_file,
+                                   mic.old_start, self.log)
+                else:
+                    os.remove(mic.old_file)
+        return app_file, app_start
 
 
 class SystemAudioCapture:
@@ -580,6 +765,19 @@ class SystemAudioCapture:
                 self._remove_mic_file()
         return self.recording_process
 
+    def split_at(self, at: float, new_output_file: str) -> AudioPart:
+        """Auto-cut: continue the recording in new_output_file from wall time
+        `at`; returns the finished part's sound (see AudioPart)."""
+        if not self._app_stream:
+            raise AudioCaptureError("No audio recording to split")
+        app_split = self._app_stream.split_at(at, new_output_file)
+        mic_split = None
+        if self._mic_stream:
+            new_mic = str(new_output_file).removesuffix(".wav") + "_mic.wav"
+            mic_split = self._mic_stream.split_at(at, new_mic)
+            self.mic_file = new_mic
+        return AudioPart(app_split, mic_split, self.callback_logger)
+
     def pause_recording(self) -> None:
         """Pause or resume the audio recording."""
         if not self.recording_process:
@@ -601,8 +799,9 @@ class SystemAudioCapture:
                 if stream:
                     stream.stop()
             if self._app_stream:
-                # The first-sample estimate keeps improving for a second
-                self.start_time = self._app_stream.start_time
+                # The first-sample estimate keeps improving for a second.
+                # After auto-cuts this is the start of the last part's file.
+                self.start_time = self._app_stream.file_start_time
                 self.callback_logger.info("Audio recording stopped")
         except Exception as e:
             self.callback_logger.error(f"Error stopping audio recording: {e}")
@@ -617,7 +816,8 @@ class SystemAudioCapture:
                     f"The microphone sent no sound; recording without it {tail}".strip()
                 )
                 self._remove_mic_file()
-            elif mix_microphone and self._app_stream:
+            elif mix_microphone and self._app_stream and self.mic_file \
+                    and os.path.exists(self.mic_file):
                 self._mix_microphone()
             else:
                 self._remove_mic_file()
@@ -638,49 +838,11 @@ class SystemAudioCapture:
         If mixing fails the mic recording is kept as <audio>_mic.wav so
         nothing is lost.
         """
-        app_file = self._app_stream.output_file
-        app_start = self._app_stream.start_time
-        mic_start = self._mic_stream.start_time
-        if app_start is None:
-            offset = 0.0
-            self.callback_logger.warning("Couldn't time the app sound; mixing unaligned")
-        else:
-            offset = mic_start - app_start  # > 0: the mic started later
-        if offset >= 0.001:
-            mic_chain = f"[1:a]adelay={offset * 1000:.0f}:all=1[mic]"
-        elif offset <= -0.001:
-            mic_chain = f"[1:a]atrim=start={-offset:.3f},asetpts=PTS-STARTPTS[mic]"
-        else:
-            mic_chain = "[1:a]anull[mic]"
-        mixed = app_file.removesuffix(".wav") + "_mixed.wav"
-        cmd = [
-            "ffmpeg", "-y", "-nostdin", "-nostats", "-loglevel", "error",
-            "-i", app_file, "-i", self.mic_file,
-            "-filter_complex",
-            # duration=first: the app recording is the timing reference.
-            # normalize=0: keep both at their own volume instead of halving.
-            f"{mic_chain};[0:a][mic]amix=inputs=2:duration=first:"
-            "dropout_transition=0:normalize=0[out]",
-            "-map", "[out]", "-c:a", "pcm_s16le", mixed,
-        ]
-        self.callback_logger.info(
-            f"Mixing in the microphone (offset {offset * 1000:.0f} ms)..."
-        )
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=1800)
-            if result.returncode != 0:
-                raise AudioCaptureError(result.stderr.strip()[-300:])
-            os.replace(mixed, app_file)
-            self.callback_logger.info("Microphone mixed in")
-            self._remove_mic_file()
-        except Exception as e:  # noqa: BLE001
-            self.callback_logger.error(
-                f"Couldn't mix in the microphone ({e}); kept it as {self.mic_file}"
-            )
-            try:
-                os.remove(mixed)
-            except OSError:
-                pass
+        if mix_microphone(
+            self._app_stream.output_file, self._app_stream.file_start_time,
+            self.mic_file, self._mic_stream.file_start_time, self.callback_logger,
+        ):
+            self.mic_file = None
 
     def cleanup(self) -> bool:
         """Clean up audio capture environment."""

@@ -44,9 +44,15 @@ def setup_logging(
 
 
 def get_incremental_filename(
-    base_name: str = "output", extension: str = ".mp4", directory: str = ""
+    base_name: str = "output", extension: str = ".mp4", directory: str = "",
+    reserved: set[str] | None = None,
 ) -> str:
-    """Generate an incremental filename that doesn't exist."""
+    """Generate an incremental filename that doesn't exist.
+
+    A number is taken if <base>_<n><ext> exists, if parts of a cut
+    recording (<base>_<n>_part*) exist, or if <base>_<n> is in reserved
+    (a recording still being made or saved).
+    """
 
     if directory:
         Path(directory).mkdir(parents=True, exist_ok=True)
@@ -54,10 +60,17 @@ def get_incremental_filename(
     else:
         base_path = Path(base_name)
 
+    reserved = reserved or set()
     i = 1
     while True:
-        filename = f"{base_path}_{i}{extension}"
-        if not Path(filename).exists():
+        stem = f"{base_path}_{i}"
+        filename = f"{stem}{extension}"
+        taken = (
+            Path(filename).exists()
+            or stem in reserved
+            or any(Path(stem).parent.glob(f"{Path(stem).name}_part*"))
+        )
+        if not taken:
             return filename
         i += 1
 
