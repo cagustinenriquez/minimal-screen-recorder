@@ -611,6 +611,16 @@ def _low_priority(cmd: list[str]) -> list[str]:
     return ["nice", "-n", "10", *cmd] if shutil.which("nice") else cmd
 
 
+def _encoder_options(video_codec: str) -> list[str]:
+    """Extra ffmpeg options for a video encoder.
+
+    x264's default preset (medium) saves at ~2x real time; veryfast is ~2.8x
+    faster, with a slightly smaller file and near-same quality on screen
+    recordings (measured 2026-12-19 on a 1080p recording).
+    """
+    return ["-preset", "veryfast"] if video_codec == "libx264" else []
+
+
 def measure_save_speed(width: int, height: int, fps: float, seconds: float = 4.0) -> float:
     """How fast this computer saves video: seconds of video per second.
 
@@ -632,7 +642,8 @@ def measure_save_speed(width: int, height: int, fps: float, seconds: float = 4.0
         start = time.monotonic()
         subprocess.run(
             _low_priority(["ffmpeg", "-y", "-nostdin", "-nostats", "-loglevel", "error",
-                           "-i", src, "-c:v", "libx264", "-f", "null", "-"]),
+                           "-i", src, "-c:v", "libx264", *_encoder_options("libx264"),
+                           "-f", "null", "-"]),
             check=True, capture_output=True, timeout=600,
         )
         return seconds / max(time.monotonic() - start, 1e-3)
@@ -804,6 +815,7 @@ def _merge_once(
             "[aligned_audio]",
             "-c:v",
             video_codec,
+            *_encoder_options(video_codec),
             "-c:a",
             audio_codec,
             "-b:a",
