@@ -1,6 +1,7 @@
 """Video capture functionality for the screen recorder."""
 
 import logging
+import shutil
 import subprocess
 import threading
 import time
@@ -549,6 +550,15 @@ def _has_video(path: str) -> bool:
         return False
 
 
+def _low_priority(cmd: list[str]) -> list[str]:
+    """Run a merge below normal priority (nice 10).
+
+    Saving runs in the background, possibly while a new recording is being
+    captured: the capture must get the CPU first or it drops frames.
+    """
+    return ["nice", "-n", "10", *cmd] if shutil.which("nice") else cmd
+
+
 def merge_audio_video(
     video_path: str,
     audio_path: str,
@@ -737,7 +747,7 @@ def _merge_once(
                 cmd[1:1] = ["-progress", "pipe:1"]  # global option, goes first
 
                 process = subprocess.Popen(
-                    cmd,
+                    _low_priority(cmd),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -875,7 +885,7 @@ def _merge_once(
                 )
                 callback_logger.info(f"FFmpeg timeout set to {timeout_seconds} seconds")
                 result = subprocess.run(
-                    cmd,
+                    _low_priority(cmd),
                     capture_output=True,
                     text=True,
                     timeout=timeout_seconds,
@@ -886,7 +896,7 @@ def _merge_once(
             # Fallback to simple execution without progress
             # Use conservative timeout for long files
             result = subprocess.run(
-                cmd,
+                _low_priority(cmd),
                 capture_output=True,
                 text=True,
                 timeout=7200,  # 2 hour timeout for very long recordings

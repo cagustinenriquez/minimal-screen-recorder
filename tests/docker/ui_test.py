@@ -105,10 +105,11 @@ def main():
     video.write_bytes(b"x" * 7734)
     audio = Path(tmp, "temp_audio_1.wav")
     audio.write_bytes(b"RIFF....WAVE")
-    app.audio_file = str(audio)
     shown = []
     ui.messagebox.showerror = lambda title, msg: shown.append((title, msg))
-    out = RecorderApp._save_sound_only(app, str(video), str(Path(tmp, "recording_8.mp4")))
+    out = RecorderApp._save_sound_only(
+        app, str(video), str(Path(tmp, "recording_8.mp4")), str(audio)
+    )
     pump(root, 0.3)
     record("no-picture recording keeps the sound as .wav",
            out == str(Path(tmp, "recording_8.wav")) and Path(out).exists()
@@ -191,6 +192,7 @@ def backup_cleanup_test():
         app.start_btn = tk.Button(root, state=tk.DISABLED)
         cleaned = []
         app._cleanup_recording = lambda: cleaned.append(True)
+        app._is_saving = lambda: False
         finished = threading.Thread(target=lambda: None)
         finished.start()
         finished.join()
@@ -261,10 +263,11 @@ def single_window_test():
            panel.time_label.cget("text") == stopped,
            f"{stopped!r} -> {panel.time_label.cget('text')!r}")
 
-    # Saving is started from the stop thread
+    # Saving runs on the save worker, also during a new recording
+    save_panel = app.save_panel
+
     def save():
-        root.after(0, panel.show_saving)
-        root.after(0, panel.update_progress, 42.0, "Encoding...")
+        root.after(0, save_panel.show_progress, 2, 42.0)
 
     # Calls from another thread need the main loop running, as in the app
     root.after(0, lambda: threading.Thread(target=save, daemon=True).start())
@@ -274,18 +277,19 @@ def single_window_test():
     record("main window fits the saving view",
            root.winfo_height() >= root.winfo_reqheight(),
            f"window {root.winfo_height()} px, needs {root.winfo_reqheight()} px")
-    record("saving shows progress in the main window",
-           shown(panel.progress_bar) and not shown(panel.time_label)
-           and panel.percentage_label.cget("text") == "42.0%" and not toplevels(),
-           f"{panel.percentage_label.cget('text')!r}, extra windows: {len(toplevels())}")
+    label = save_panel.label.cget("text")
+    record("saving shows progress in the main window, next to the recording",
+           shown(save_panel.frame) and shown(panel.time_label)
+           and "42%" in label and "1 more waiting" in label and not toplevels(),
+           f"{label!r}, extra windows: {len(toplevels())}")
 
-    record("still on top while saving", on_top())
     shown_on_top = []
     app._message(lambda title, text: shown_on_top.append(on_top()), "t", "m")
     record("message boxes aren't covered by the window", shown_on_top == [False],
            f"on top when shown: {shown_on_top}")
     app._set_on_top(True)
     app._cleanup_recording()
+    save_panel.show_progress(0)
     pump(root, 0.3)
     record("not on top after the recording is done", not on_top())
     record("panel hidden and window shrinks back after saving",
