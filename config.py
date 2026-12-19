@@ -44,6 +44,10 @@ class RecorderConfig:
     # Save stopped recordings in the background, so a new recording can
     # start while the last one is still being saved (off: wait for it)
     background_saving: bool = False
+    # Auto-cut: split long recordings into parts of this many minutes, each
+    # saved while the next one records (needs background saving)
+    split_recordings: bool = False
+    split_minutes: float = 15
 
     # Debug settings
     debug_mode: bool = False

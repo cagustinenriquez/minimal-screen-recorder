@@ -7,6 +7,7 @@ import threading
 import tkinter as tk
 import urllib.parse
 import webbrowser
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -47,6 +48,8 @@ class RecordingPanel:
         self.on_resize = on_resize or (lambda: None)
         self.visible = False
         self._tick_id = None
+        self.part = 1
+        self.paused = False
 
         style = {"bg": self.BG, "fg": "#ffffff"}
         self.frame = tk.Frame(parent, bg=self.BG, padx=12, pady=8)
@@ -61,10 +64,15 @@ class RecordingPanel:
         )
         self.info_label.pack()
 
+    def _status_text(self) -> str:
+        text = "⏸️ PAUSED" if self.paused else "🔴 RECORDING"
+        return f"{text} · part {self.part}" if self.part > 1 else text
+
     def show_recording(self):
         """Show the panel with the timer starting from zero."""
+        self.part, self.paused = 1, False
         self.time_label.config(text="00:00:00")
-        self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
+        self.status_label.config(text=self._status_text(), fg="#ffffff")
         self.info_label.config(text="", fg="#ffffff")
         if not self.visible:
             self.visible = True
@@ -78,12 +86,19 @@ class RecordingPanel:
             self.status_label.config(text="⚠️ NO PICTURE", fg="#ff6b6b")
             self.info_label.config(text=text, fg="#ff6b6b")
         else:
-            self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
+            self.status_label.config(text=self._status_text(), fg="#ffffff")
             self.info_label.config(text="", fg="#ffffff")
 
     def set_paused(self, paused: bool):
         """Update the status for pause/resume."""
-        self.status_label.config(text="⏸️ PAUSED" if paused else "🔴 RECORDING")
+        self.paused = paused
+        self.status_label.config(text=self._status_text())
+
+    def set_part(self, part: int):
+        """Auto-cut: show which part is being recorded."""
+        self.part = part
+        if self.status_label.cget("text") != "⚠️ NO PICTURE":
+            self.status_label.config(text=self._status_text())
 
     def hide(self):
         """Hide the panel (recording stopped or cancelled)."""
@@ -174,6 +189,11 @@ class SaveJob:
     audio_lead_s: float
     frames_recorded: int
     audio_wanted: bool
+    # Set for parts of a cut recording (recording_7_part2.mp4); otherwise
+    # the next free name is picked when it's saved
+    final_output: str | None = None
+    # Runs on the save worker before saving (a part's sound is finished there)
+    prepare: "Callable[[SaveJob], None] | None" = None
 
 
 class SettingsWindow:
@@ -377,6 +397,39 @@ class SettingsWindow:
             selectcolor="#2e2e2e",
             **style,
         ).grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
+        row += 1
+
+        # Auto-cut
+        split_frame = tk.Frame(self.general_frame, bg="#1e1e1e")
+        split_frame.grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=(5, 0))
+        self.split_var = tk.BooleanVar()
+        tk.Checkbutton(
+            split_frame, text="Split recordings into parts of",
+            variable=self.split_var, command=self._on_split_toggled,
+            selectcolor="#2e2e2e", **style,
+        ).pack(side=tk.LEFT)
+        self.split_minutes_var = tk.StringVar()
+        tk.Entry(
+            split_frame, textvariable=self.split_minutes_var, width=4, **entry_style
+        ).pack(side=tk.LEFT, padx=(2, 4))
+        tk.Label(split_frame, text="minutes", **style).pack(side=tk.LEFT)
+        row += 1
+
+        suggest_frame = tk.Frame(self.general_frame, bg="#1e1e1e")
+        suggest_frame.grid(row=row, column=0, columnspan=2, sticky="w", padx=25, pady=(0, 5))
+        self.suggest_btn = tk.Button(
+            suggest_frame, text="Suggest a length", command=self._suggest_split,
+            bg="#3a3a3a", fg="white",
+        )
+        self.suggest_btn.pack(side=tk.LEFT)
+        self.suggest_label = tk.Label(
+            self.general_frame, text="Each part is saved while the next one "
+            "records, so a long recording\nis ready soon after Stop.",
+            justify=tk.LEFT, wraplength=360, font=("Arial", 9),
+            bg="#1e1e1e", fg="#aaaaaa",
+        )
+        row += 1
+        self.suggest_label.grid(row=row, column=0, columnspan=2, sticky="w", padx=25)
 
     def _setup_buttons(self):
         """Set up OK/Cancel buttons."""
@@ -420,6 +473,8 @@ class SettingsWindow:
         self.debug_var.set(self.config.debug_mode)
         self.auto_increment_var.set(self.config.auto_increment_filename)
         self.background_saving_var.set(self.config.background_saving)
+        self.split_var.set(self.config.split_recordings)
+        self.split_minutes_var.set(f"{self.config.split_minutes:g}")
 
     def _browse_directory(self):
         """Browse for output directory."""
@@ -442,6 +497,12 @@ class SettingsWindow:
             self.config.debug_mode = self.debug_var.get()
             self.config.auto_increment_filename = self.auto_increment_var.get()
             self.config.background_saving = self.background_saving_var.get()
+            minutes = float(self.split_minutes_var.get())
+            if not 1 <= minutes <= 240:
+                self._show_status("Parts must be 1 to 240 minutes long.", error=True)
+                return
+            self.config.split_minutes = minutes
+            self.config.split_recordings = self.split_var.get()
 
             # Validate and save
             issues = self.config_manager.validate_config()
@@ -457,9 +518,49 @@ class SettingsWindow:
 
         except ValueError:
             self._show_status(
-                "Quality and Audio Delay must be whole numbers (for example 95 or -100).",
+                "Quality and Audio Delay must be whole numbers (for example 95 or "
+                "-100), and the part length a number of minutes.",
                 error=True,
             )
+
+    def _on_split_toggled(self):
+        # Parts are saved while the next one records
+        if self.split_var.get():
+            self.background_saving_var.set(True)
+
+    def _suggest_split(self):
+        """Measure how fast this computer saves video and suggest a part length."""
+        from video import measure_save_speed, suggest_split_minutes
+
+        width = self.window.winfo_screenwidth()
+        height = self.window.winfo_screenheight()
+        fps = self.config.fps
+        self.suggest_btn.config(state=tk.DISABLED)
+        self.suggest_label.config(text="Measuring (a few seconds)...", fg="#aaaaaa")
+
+        def show(minutes, text, error=False):
+            try:
+                self.suggest_btn.config(state=tk.NORMAL)
+                self.suggest_label.config(text=text, fg="#f87171" if error else "#4ade80")
+                if minutes:
+                    self.split_minutes_var.set(str(minutes))
+            except tk.TclError:
+                pass  # settings closed meanwhile
+
+        def work():
+            try:
+                minutes, text = suggest_split_minutes(
+                    measure_save_speed(width, height, fps)
+                )
+                result = (minutes, text, minutes is None)
+            except Exception as e:  # noqa: BLE001
+                result = (None, f"Couldn't measure: {e}", True)
+            try:
+                self.window.after(0, show, *result)
+            except (RuntimeError, tk.TclError):
+                pass
+
+        threading.Thread(target=work, daemon=True).start()
 
     def _show_status(self, text: str, error: bool = False):
         """Show a message under the settings (green for OK, red for errors)."""
@@ -491,6 +592,13 @@ class RecorderApp:
         self._save_lock = threading.Lock()
         self._saves_pending = 0  # queued + the one being saved
         self._start_blocked = False  # a recording is starting/running/stopping
+        # Auto-cut: names in use by recordings not saved yet, and the current
+        # recording's base name (".../recording_7"; parts are _part1, _part2...)
+        self._reserved_names: set[str] = set()
+        self._split_base: str | None = None
+        self._part_audio: dict = {}
+        self._temp_stem = ""
+        self._audio_stem = ""
         self._save_worker: threading.Thread | None = None
         self._closing_after_save = False
         self._session = 0
@@ -1107,6 +1215,30 @@ class RecorderApp:
                     / f"temp_audio_{int(time.time())}_{self._session}.wav"
                 )
 
+            # Auto-cut: the parts are <base>_part1, _part2... The base is
+            # chosen now, so parts saved while recording share one number.
+            self._split_base = None
+            if self.config.split_recordings:
+                ext = f".{self.config.output_format}"
+                if self.config.auto_increment_filename:
+                    name = get_incremental_filename(
+                        base_name=str(Path(self.config.output_directory) / "recording"),
+                        extension=ext, reserved=self._reserved_names,
+                    )
+                    self._split_base = name.removesuffix(ext)
+                    self._reserved_names.add(self._split_base)
+                else:
+                    self._split_base = temp_video.removesuffix("_temp.avi")
+                self._temp_stem = temp_video.removesuffix(".avi")
+                self._audio_stem = (self.audio_file or "").removesuffix(".wav")
+                self.recorder.split_every_frames = max(
+                    1, round(self.config.split_minutes * 60 * fps)
+                )
+                self.recorder.on_split = self._on_split
+                self.recorder.on_part_done = self._on_part_done
+                self._part_audio = {}
+                self._log(f"Recording in parts of {self.config.split_minutes:g} min")
+
             # Open the screen capture before starting audio, so the time the
             # user spends in the "Share screen" dialog doesn't put audio ahead.
             self._block_start()
@@ -1375,9 +1507,12 @@ class RecorderApp:
                             audio_file=self.audio_file,
                             audio_lead_s=self._audio_lead_seconds(),
                             frames_recorded=(
-                                self.recorder.frames_recorded if self.recorder else 0
+                                self.recorder.part_frames if self.recorder else 0
                             ),
                             audio_wanted=self._audio_wanted,
+                            final_output=self._split_name(
+                                self.recorder.part if self.recorder else 1, last=True
+                            ),
                         )
                     )
                 else:
@@ -1429,6 +1564,10 @@ class RecorderApp:
                 # Stop recording
                 self.recording_timer.stop()
                 self.recorder.stop_recording()
+                # Auto-cut: earlier parts are kept (already queued); a
+                # recording never cut gives its reserved name back
+                if self._split_base and self.recorder.part == 1:
+                    self._reserved_names.discard(self._split_base)
 
                 # Stop audio
                 if self.audio_capture:
@@ -1557,10 +1696,13 @@ class RecorderApp:
             self._on_main_thread(self._show_save_progress, percentage)
 
         try:
-            if self.config.auto_increment_filename:
+            if job.final_output:
+                final_output = job.final_output
+            elif self.config.auto_increment_filename:
                 final_output = get_incremental_filename(
                     base_name=str(Path(self.config.output_directory) / "recording"),
                     extension=f".{self.config.output_format}",
+                    reserved=self._reserved_names,
                 )
             else:
                 final_output = video_file.replace(
@@ -1936,8 +2078,8 @@ class RecorderApp:
         except (RuntimeError, tk.TclError):
             pass  # the app is closing; the work itself carries on
 
-    def _enqueue_save(self, job: SaveJob):
-        """Queue a stopped recording to be saved (any thread)."""
+    def _enqueue_save(self, job: SaveJob, what: str = "Recording"):
+        """Queue a stopped recording (or a finished part) to be saved (any thread)."""
         with self._save_lock:
             self._saves_pending += 1
             waiting = self._saves_pending - 1
@@ -1947,10 +2089,11 @@ class RecorderApp:
                 )
                 self._save_worker.start()
         self._save_queue.put(job)
+        verb = "finished" if what != "Recording" else "stopped"
         if waiting:
-            self._log(f"Recording stopped; it will be saved after {waiting} more")
+            self._log(f"{what} {verb}; it will be saved after {waiting} more")
         else:
-            self._log("Recording stopped; saving it...")
+            self._log(f"{what} {verb}; saving it...")
         self._on_main_thread(self._show_save_progress, None)
 
     def _save_worker_loop(self):
@@ -1959,6 +2102,8 @@ class RecorderApp:
             job = self._save_queue.get()
             try:
                 self._on_main_thread(self._show_save_progress, 0.0)
+                if job.prepare:
+                    job.prepare(job)
                 final_output = self._process_output(job)
                 self._on_main_thread(self._save_finished, final_output)
             except Exception as e:  # noqa: BLE001  # one bad save mustn't stop the queue
@@ -1976,6 +2121,51 @@ class RecorderApp:
         self.save_panel.show_progress(self._saves_pending, percentage)
         self._update_start_button()
 
+    def _background_saving(self) -> bool:
+        """Auto-cut saves parts while recording, so it implies background saving."""
+        return bool(self.config.background_saving or self.config.split_recordings)
+
+    def _split_name(self, part: int, last: bool = False) -> str | None:
+        """Final name of a part of the current recording (None: not cut)."""
+        if not self._split_base:
+            return None
+        ext = f".{self.config.output_format}"
+        if last and part == 1:
+            return self._split_base + ext  # never cut: a plain recording
+        return f"{self._split_base}_part{part}{ext}"
+
+    def _on_split(self, at: float) -> str | None:
+        """Auto-cut (recording thread): files for the next part; splits the sound."""
+        n = self.recorder.part + 1
+        new_video = f"{self._temp_stem}_p{n}.avi"
+        if self.audio_capture:
+            new_audio = f"{self._audio_stem}_p{n}.wav"
+            self._part_audio[n - 1] = self.audio_capture.split_at(at, new_audio)
+            self.audio_file = new_audio
+        self.video_file = new_video
+        return new_video
+
+    def _on_part_done(self, old_file: str, frames: int, first: float | None):
+        """Auto-cut (recording thread): queue the finished part."""
+        n = self.recorder.part - 1
+        part_audio = self._part_audio.pop(n, None)
+
+        def prepare(job: SaveJob):
+            if part_audio is None:
+                return
+            audio_file, audio_start = part_audio.finish()
+            job.audio_file = audio_file
+            if audio_start is not None and first is not None:
+                lead = first - audio_start
+                job.audio_lead_s = lead if -5.0 < lead < 5.0 else 0.0
+
+        self._enqueue_save(SaveJob(
+            video_file=old_file, audio_file=None, audio_lead_s=0.0,
+            frames_recorded=frames, audio_wanted=self._audio_wanted,
+            final_output=self._split_name(n), prepare=prepare,
+        ), what=f"Part {n}")
+        self._on_main_thread(self.recording_panel.set_part, n + 1)
+
     def _block_start(self):
         """Disable Start while a recording starts, runs or stops.
 
@@ -1990,7 +2180,7 @@ class RecorderApp:
         busy = (
             getattr(self, "_start_blocked", False)
             or (self.recorder is not None and self.recorder.recording)
-            or (not self.config.background_saving and self._saves_pending > 0)
+            or (not self._background_saving() and self._saves_pending > 0)
         )
         self.start_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
 
