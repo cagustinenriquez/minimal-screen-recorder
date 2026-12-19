@@ -41,6 +41,9 @@ class RecorderConfig:
     default_monitor: int = 1
     output_directory: str = ""
     auto_increment_filename: bool = True
+    # Save stopped recordings in the background, so a new recording can
+    # start while the last one is still being saved (off: wait for it)
+    background_saving: bool = False
 
     # Debug settings
     debug_mode: bool = False

@@ -1,11 +1,13 @@
 """Enhanced UI for the screen recorder with better UX and controls."""
 
 import os
+import queue
 import subprocess
 import threading
 import tkinter as tk
 import urllib.parse
 import webbrowser
+from dataclasses import dataclass
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
@@ -33,10 +35,9 @@ from video import (
 
 
 class RecordingPanel:
-    """Recording and saving status, shown inside the main window.
+    """Recording status, shown inside the main window while recording.
 
-    Hidden when idle. While recording: status and a running timer. While
-    saving: a progress bar with the percentage. Main thread only.
+    Hidden when idle: status and a running timer. Main thread only.
     """
 
     BG = "#262626"
@@ -45,7 +46,6 @@ class RecordingPanel:
         self.timer = timer
         self.on_resize = on_resize or (lambda: None)
         self.visible = False
-        self.saving = False
         self._tick_id = None
 
         style = {"bg": self.BG, "fg": "#ffffff"}
@@ -56,48 +56,21 @@ class RecordingPanel:
             self.frame, text="00:00:00", font=("Arial", 20, "bold"), **style
         )
         self.time_label.pack()
-        self.progress_var = tk.DoubleVar()
-        self.progress_bar = ttk.Progressbar(
-            self.frame, variable=self.progress_var, maximum=100, length=300,
-            mode="determinate",
-        )
-        self.percentage_label = tk.Label(self.frame, text="0%", font=("Arial", 10), **style)
         self.info_label = tk.Label(
             self.frame, text="", font=("Arial", 9), wraplength=340, **style
         )
         self.info_label.pack()
 
     def show_recording(self):
-        """Switch to the recording view (status and timer) and show it."""
-        self.saving = False
-        self.progress_bar.pack_forget()
-        self.percentage_label.pack_forget()
-        self.time_label.pack(before=self.info_label)
+        """Show the panel with the timer starting from zero."""
         self.time_label.config(text="00:00:00")
         self.status_label.config(text="🔴 RECORDING", fg="#ffffff")
         self.info_label.config(text="", fg="#ffffff")
-        self._show()
+        if not self.visible:
+            self.visible = True
+            self.frame.grid()
+            self.on_resize()
         self._tick()
-
-    def show_saving(self):
-        """Switch to the saving view (progress bar) and show it."""
-        self.saving = True
-        self._stop_tick()
-        self.time_label.pack_forget()
-        self.progress_var.set(0)
-        self.percentage_label.config(text="0%")
-        self.progress_bar.pack(before=self.info_label, pady=(6, 2))
-        self.percentage_label.pack(before=self.info_label)
-        self.status_label.config(text="🎬 Saving recording...", fg="#ffffff")
-        self.info_label.config(text="Merging audio and video...", fg="#ffffff")
-        self._show()
-
-    def update_progress(self, percentage: float, info: str = ""):
-        """Update the saving progress."""
-        self.progress_var.set(percentage)
-        self.percentage_label.config(text=f"{percentage:.1f}%")
-        if info:
-            self.info_label.config(text=info)
 
     def show_capture_warning(self, text: str | None):
         """Show (or clear, with None) a warning that the screen isn't captured."""
@@ -113,24 +86,17 @@ class RecordingPanel:
         self.status_label.config(text="⏸️ PAUSED" if paused else "🔴 RECORDING")
 
     def hide(self):
-        """Hide the panel (recording finished or cancelled)."""
+        """Hide the panel (recording stopped or cancelled)."""
         self._stop_tick()
-        self.saving = False
         if self.visible:
             self.visible = False
             self.frame.grid_remove()
             self.on_resize()
 
-    def _show(self):
-        # Refit every time: the recording and saving views differ in height
-        self.visible = True
-        self.frame.grid()
-        self.on_resize()
-
     def _tick(self):
-        """Refresh the timer twice a second while recording."""
+        """Refresh the timer twice a second while shown."""
         self._tick_id = None
-        if not self.visible or self.saving:
+        if not self.visible:
             return
         try:
             if self.timer.is_running:  # stopped: keep showing the final time
@@ -146,6 +112,68 @@ class RecordingPanel:
             except tk.TclError:
                 pass
             self._tick_id = None
+
+
+class SaveQueuePanel:
+    """Progress of the recordings being saved, under the recording panel.
+
+    Saving runs in the background, so this can show while a new recording
+    is running. Hidden when nothing is waiting to be saved. Main thread only.
+    """
+
+    BG = "#262626"
+
+    def __init__(self, parent, on_resize=None):
+        self.on_resize = on_resize or (lambda: None)
+        self.visible = False
+        self.percentage = 0.0
+
+        style = {"bg": self.BG, "fg": "#ffffff"}
+        self.frame = tk.Frame(parent, bg=self.BG, padx=12, pady=6)
+        self.label = tk.Label(self.frame, text="", font=("Arial", 10), anchor="w", **style)
+        self.label.pack(fill=tk.X)
+        self.progress_var = tk.DoubleVar()
+        self.progress_bar = ttk.Progressbar(
+            self.frame, variable=self.progress_var, maximum=100, length=300,
+            mode="determinate",
+        )
+        self.progress_bar.pack(fill=tk.X, pady=(4, 0))
+
+    def show_progress(self, unsaved: int, percentage: float | None = None):
+        """Show the save in progress; unsaved counts it and the ones waiting."""
+        if unsaved <= 0:
+            self.percentage = 0.0
+            if self.visible:
+                self.visible = False
+                self.frame.grid_remove()
+                self.on_resize()
+            return
+        if percentage is not None:
+            self.percentage = percentage
+        self.progress_var.set(self.percentage)
+        text = f"💾 Saving recording... {self.percentage:.0f}%"
+        if unsaved > 1:
+            text += f"   ·   {unsaved - 1} more waiting"
+        self.label.config(text=text)
+        if not self.visible:
+            self.visible = True
+            self.frame.grid()
+            self.on_resize()
+
+
+@dataclass
+class SaveJob:
+    """A stopped recording waiting to be saved: its own files and timing.
+
+    Saving runs while a new recording may already be using the app's
+    recorder and audio, so everything the save needs is copied here.
+    """
+
+    video_file: str
+    audio_file: str | None
+    audio_lead_s: float
+    frames_recorded: int
+    audio_wanted: bool
 
 
 class SettingsWindow:
@@ -336,6 +364,19 @@ class SettingsWindow:
             variable=self.auto_increment_var,
             **style,
         ).grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
+        row += 1
+
+        # Save queue
+        self.background_saving_var = tk.BooleanVar()
+        tk.Checkbutton(
+            self.general_frame,
+            text="Save in the background (start a new recording\n"
+            "while the last one is still being saved)",
+            variable=self.background_saving_var,
+            justify=tk.LEFT,
+            selectcolor="#2e2e2e",
+            **style,
+        ).grid(row=row, column=0, columnspan=2, sticky="w", padx=5, pady=5)
 
     def _setup_buttons(self):
         """Set up OK/Cancel buttons."""
@@ -378,6 +419,7 @@ class SettingsWindow:
         self.output_dir_var.set(self.config.output_directory)
         self.debug_var.set(self.config.debug_mode)
         self.auto_increment_var.set(self.config.auto_increment_filename)
+        self.background_saving_var.set(self.config.background_saving)
 
     def _browse_directory(self):
         """Browse for output directory."""
@@ -399,6 +441,7 @@ class SettingsWindow:
             self.config.output_directory = self.output_dir_var.get()
             self.config.debug_mode = self.debug_var.get()
             self.config.auto_increment_filename = self.auto_increment_var.get()
+            self.config.background_saving = self.background_saving_var.get()
 
             # Validate and save
             issues = self.config_manager.validate_config()
@@ -442,6 +485,13 @@ class RecorderApp:
         self.root.configure(bg="#1e1e1e")
         # Thread saving the last recording, and whether to quit when it's done
         self._saving_thread: threading.Thread | None = None
+        # Stopped recordings are saved one at a time, in order, in the
+        # background, so a new recording can start right away.
+        self._save_queue: queue.Queue[SaveJob] = queue.Queue()
+        self._save_lock = threading.Lock()
+        self._saves_pending = 0  # queued + the one being saved
+        self._start_blocked = False  # a recording is starting/running/stopping
+        self._save_worker: threading.Thread | None = None
         self._closing_after_save = False
         self._session = 0
         self._audio_wanted = False
@@ -675,6 +725,13 @@ class RecorderApp:
         self.recording_panel.frame.grid_remove()
         row += 1
 
+        self.save_panel = SaveQueuePanel(main_frame, on_resize=self._refit_window)
+        self.save_panel.frame.grid(
+            row=row, column=0, columnspan=3, sticky="ew", pady=(0, 10)
+        )
+        self.save_panel.frame.grid_remove()
+        row += 1
+
         # Control buttons: recording controls on one row, the rest below
         buttons_frame = tk.Frame(main_frame, bg="#1e1e1e")
         buttons_frame.grid(row=row, column=0, columnspan=3, pady=(10, 5))
@@ -840,6 +897,8 @@ class RecorderApp:
         """Show a message box (main thread); not on top, so it can't hide behind."""
         self._set_on_top(False)
         show(title, text)
+        if self.recorder and self.recorder.recording:
+            self._set_on_top(True)  # a save finished during a new recording
 
     def _refit_window(self):
         """Grow or shrink the window to fit, keeping it where it is."""
@@ -931,6 +990,10 @@ class RecorderApp:
 
     def start_recording(self):
         """Start recording with enhanced error handling."""
+        # F1 calls this too: respect a disabled Start (recording, stopping,
+        # or waiting for a save with background saving off)
+        if self.start_btn.cget("state") == tk.DISABLED:
+            return
         try:
             self._log("=== START RECORDING CALLED ===")
             # Each recording gets a number. Delayed backup cleanups from an
@@ -1013,11 +1076,12 @@ class RecorderApp:
 
                 # Unique per recording: a new recording must never overwrite
                 # the video of one that is still being saved.
-                temp_video = f"{base_name}_temp_{int(time.time())}.avi"
+                temp_video = f"{base_name}_temp_{int(time.time())}_{self._session}.avi"
 
                 # Next to the temp video, not in whatever folder the app started in
                 self.audio_file = str(
-                    Path(temp_video).parent / f"temp_audio_{int(time.time())}.wav"
+                    Path(temp_video).parent
+                    / f"temp_audio_{int(time.time())}_{self._session}.wav"
                 )
             else:
                 temp_video = filedialog.asksaveasfilename(
@@ -1039,12 +1103,13 @@ class RecorderApp:
 
                 # Next to the temp video, not in whatever folder the app started in
                 self.audio_file = str(
-                    Path(temp_video).parent / f"temp_audio_{int(time.time())}.wav"
+                    Path(temp_video).parent
+                    / f"temp_audio_{int(time.time())}_{self._session}.wav"
                 )
 
             # Open the screen capture before starting audio, so the time the
             # user spends in the "Share screen" dialog doesn't put audio ahead.
-            self.start_btn.config(state=tk.DISABLED)
+            self._block_start()
             self._log("Preparing screen capture...")
             self._capture_result = None
 
@@ -1146,7 +1211,6 @@ class RecorderApp:
             self.root.after(100, self._wait_for_capture, temp_video)
             return
         if result != "ok":
-            self.start_btn.config(state=tk.NORMAL)
             self._log(f"Could not start screen capture: {result}")
             messagebox.showerror("Screen Capture", str(result))
             self._cleanup_recording()
@@ -1175,7 +1239,7 @@ class RecorderApp:
         self.video_file = self.recorder.start_recording(temp_video)
 
         # Update UI
-        self.start_btn.config(state=tk.DISABLED)
+        self._block_start()
         # Mic changes can't apply mid-recording; lock them until it ends
         self.mic_check.config(state=tk.DISABLED)
         self.mic_combo.config(state=tk.DISABLED)
@@ -1208,7 +1272,7 @@ class RecorderApp:
 
         rec = self.recorder
         panel = self.recording_panel
-        if not rec or not rec.recording or not panel.visible or panel.saving:
+        if not rec or not rec.recording or not panel.visible:
             return
         now = time.monotonic()
         frames = rec.frames_recorded
@@ -1240,7 +1304,7 @@ class RecorderApp:
         self._log("Stopping recording...")
 
         # Update UI immediately to show responsiveness
-        self.start_btn.config(state=tk.DISABLED)
+        self._block_start()
         self.stop_btn.config(state=tk.DISABLED, text="Stopping...")
         self.cancel_btn.config(state=tk.DISABLED)
         self.root.update_idletasks()
@@ -1303,25 +1367,19 @@ class RecorderApp:
                 else:
                     self._log(f"✗ Audio file missing or empty: {self.audio_file}")
 
-                # Process output only if we have valid video
-                self._log("=== PROCESSING OUTPUT ===")
+                # Queue the save; the app is free for a new recording
                 if video_output and Path(video_output).exists():
-                    self._log("Starting output processing...")
-                    final_output = self._process_output(video_output)
-                    if final_output:
-
-                        def _update_ui_with_saved_recording():
-                            self.last_saved_recording = final_output
-                            self.open_file_btn.config(state=tk.NORMAL)
-                            self._log(f"✓ Recording saved successfully: {final_output}")
-
-                        self.root.after(0, _update_ui_with_saved_recording)
-                    else:
-
-                        def _update_ui_with_error():
-                            self._log("✗ Failed to process recording")
-
-                        self.root.after(0, _update_ui_with_error)
+                    self._enqueue_save(
+                        SaveJob(
+                            video_file=video_output,
+                            audio_file=self.audio_file,
+                            audio_lead_s=self._audio_lead_seconds(),
+                            frames_recorded=(
+                                self.recorder.frames_recorded if self.recorder else 0
+                            ),
+                            audio_wanted=self._audio_wanted,
+                        )
+                    )
                 else:
 
                     def _update_ui_with_no_video():
@@ -1360,7 +1418,7 @@ class RecorderApp:
         self._log("Cancelling recording...")
 
         # Update UI immediately to show responsiveness
-        self.start_btn.config(state=tk.DISABLED)
+        self._block_start()
         self.stop_btn.config(state=tk.DISABLED)
         self.cancel_btn.config(state=tk.DISABLED, text="Cancelling...")
         self.root.update_idletasks()
@@ -1431,7 +1489,9 @@ class RecorderApp:
             return 0.0
         return lead
 
-    def _keep_unmerged(self, video_file: str, final_output: str) -> str:
+    def _keep_unmerged(
+        self, video_file: str, final_output: str, audio_file: str | None
+    ) -> str:
         """Merging failed: save the video and the sound side by side.
 
         Nothing is lost: the user gets <name>.avi (video) and <name>.wav
@@ -1443,9 +1503,9 @@ class RecorderApp:
         video_out = str(base.with_suffix(Path(video_file).suffix or ".avi"))
         shutil.move(video_file, video_out)
         audio_out = None
-        if self.audio_file and Path(self.audio_file).exists():
+        if audio_file and Path(audio_file).exists():
             audio_out = str(base.with_suffix(".wav"))
-            shutil.move(self.audio_file, audio_out)
+            shutil.move(audio_file, audio_out)
         self._log(f"Merge failed; saved video {video_out} and sound {audio_out}")
 
         message = (
@@ -1460,16 +1520,18 @@ class RecorderApp:
         )
         return video_out
 
-    def _save_sound_only(self, video_file: str, final_output: str) -> str | None:
+    def _save_sound_only(
+        self, video_file: str, final_output: str, audio_file: str | None
+    ) -> str | None:
         """The screen wasn't captured at all: keep the sound and say so."""
         import shutil
 
         self._log("ERROR: No video frames were recorded")
         Path(video_file).unlink(missing_ok=True)
         audio_out = None
-        if self.audio_file and Path(self.audio_file).exists():
+        if audio_file and Path(audio_file).exists():
             audio_out = str(Path(final_output).with_suffix(".wav"))
-            shutil.move(self.audio_file, audio_out)
+            shutil.move(audio_file, audio_out)
             self._log(f"Saved the sound only: {audio_out}")
 
         message = "The screen wasn't recorded, so this recording has no picture."
@@ -1481,27 +1543,18 @@ class RecorderApp:
         )
         return audio_out
 
-    def _process_output(self, video_file: str) -> str | None:
-        """Process the recorded output (merge audio/video, cleanup)."""
-        # Show the saving progress in the main window (this runs on the
-        # stop thread, so the Tk calls go through the main thread)
-        panel = self.recording_panel
+    def _process_output(self, job: SaveJob) -> str | None:
+        """Save a stopped recording (merge audio/video, cleanup).
 
-        def on_main_thread(fn, *args):
-            try:
-                self.root.after(0, fn, *args)
-            except (RuntimeError, tk.TclError):
-                pass  # the app is closing; the merge carries on
-
-        def _update(percentage: float, info: str):
-            if panel.saving:
-                panel.update_progress(percentage, info)
+        Runs on the save worker thread, possibly while a new recording is
+        running: it only uses the job's files, never the app's recorder.
+        """
+        video_file = job.video_file
+        audio_file = job.audio_file
 
         def progress_callback(percentage: float, info: str):
             """Update processing progress (called from the merge thread)."""
-            on_main_thread(_update, percentage, info)
-
-        on_main_thread(panel.show_saving)
+            self._on_main_thread(self._show_save_progress, percentage)
 
         try:
             if self.config.auto_increment_filename:
@@ -1519,21 +1572,21 @@ class RecorderApp:
                 Path(video_file).stat().st_size if Path(video_file).exists() else 0
             )
             audio_size = (
-                Path(self.audio_file).stat().st_size
-                if self.audio_file and Path(self.audio_file).exists()
+                Path(audio_file).stat().st_size
+                if audio_file and Path(audio_file).exists()
                 else 0
             )
 
             self._log(f"Video file: {video_file} ({video_size} bytes)")
-            self._log(f"Audio file: {self.audio_file} ({audio_size} bytes)")
+            self._log(f"Audio file: {audio_file} ({audio_size} bytes)")
 
-            if self.recorder and self.recorder.frames_recorded == 0:
-                return self._save_sound_only(video_file, final_output)
+            if job.frames_recorded == 0:
+                return self._save_sound_only(video_file, final_output, audio_file)
 
             # Merge audio and video if both exist
             if (
-                self.audio_file
-                and Path(self.audio_file).exists()
+                audio_file
+                and Path(audio_file).exists()
                 and Path(video_file).exists()
             ):
                 if video_size < 1000:  # Less than 1KB indicates a problem
@@ -1542,14 +1595,14 @@ class RecorderApp:
                 self._log("Merging audio and video...")
                 success = merge_audio_video(
                     video_file,
-                    self.audio_file,
+                    audio_file,
                     final_output,
                     video_codec="libx264"
                     if self.config.output_format == "mp4"
                     else "copy",
                     audio_codec="aac",
                     audio_delay_ms=self.config.audio_delay_ms,
-                    audio_lead_s=self._audio_lead_seconds(),
+                    audio_lead_s=job.audio_lead_s,
                     log_callback=self._log,
                     progress_callback=progress_callback,
                 )
@@ -1565,23 +1618,23 @@ class RecorderApp:
 
                     # Clean up temporary files
                     temp_files = [video_file]
-                    if self.audio_file:
-                        temp_files.append(self.audio_file)
+                    if audio_file:
+                        temp_files.append(audio_file)
                     cleanup_temp_files(temp_files, self._log)
                     return final_output
                 else:
-                    return self._keep_unmerged(video_file, final_output)
+                    return self._keep_unmerged(video_file, final_output, audio_file)
             else:
                 # Only video, rename to final output
                 missing_files = []
                 if not Path(video_file).exists():
                     missing_files.append("video")
-                if not self.audio_file or not Path(self.audio_file).exists():
+                if not audio_file or not Path(audio_file).exists():
                     missing_files.append("audio")
 
                 if missing_files:
                     self._log(f"Missing files: {', '.join(missing_files)}")
-                if "audio" in missing_files and self._audio_wanted:
+                if "audio" in missing_files and job.audio_wanted:
                     self.root.after(
                         0, self._message, messagebox.showwarning,
                         "Recorded without sound",
@@ -1595,8 +1648,8 @@ class RecorderApp:
                     shutil.move(video_file, final_output)
 
                     # Clean up audio temp file if it exists
-                    if self.audio_file and Path(self.audio_file).exists():
-                        cleanup_temp_files([self.audio_file], self._log)
+                    if audio_file and Path(audio_file).exists():
+                        cleanup_temp_files([audio_file], self._log)
 
                     return final_output
                 else:
@@ -1604,8 +1657,8 @@ class RecorderApp:
 
                     # Clean up temp files even if processing failed
                     temp_files = []
-                    if self.audio_file and Path(self.audio_file).exists():
-                        temp_files.append(self.audio_file)
+                    if audio_file and Path(audio_file).exists():
+                        temp_files.append(audio_file)
                     if temp_files:
                         cleanup_temp_files(temp_files, self._log)
 
@@ -1616,20 +1669,14 @@ class RecorderApp:
 
             # Clean up temp files even if processing failed
             temp_files = []
-            if (
-                hasattr(self, "audio_file")
-                and self.audio_file
-                and Path(self.audio_file).exists()
-            ):
-                temp_files.append(self.audio_file)
-            if "video_file" in locals() and Path(video_file).exists():
+            if audio_file and Path(audio_file).exists():
+                temp_files.append(audio_file)
+            if Path(video_file).exists():
                 temp_files.append(video_file)
             if temp_files:
                 cleanup_temp_files(temp_files, self._log)
 
             return None
-        finally:
-            on_main_thread(panel.hide)
 
     def _cleanup_recording(self):
         """Clean up recording state."""
@@ -1652,7 +1699,8 @@ class RecorderApp:
             self.audio_capture = None
 
         # Update UI
-        self.start_btn.config(state=tk.NORMAL)
+        self._start_blocked = False
+        self._update_start_button()
         self.mic_check.config(state=tk.NORMAL)
         self.mic_combo.config(state="readonly")
         self.pause_btn.config(state=tk.DISABLED, text="⏸️ Pause")
@@ -1841,9 +1889,14 @@ class RecorderApp:
         if self._is_saving():
             if not self._closing_after_save:
                 self._close_when_saved()
+                pending = getattr(self, "_saves_pending", 0)
+                what = (
+                    f"{pending} recordings are" if pending > 1
+                    else "Your recording is"
+                )
                 messagebox.showinfo(
                     "Saving recording",
-                    "Your recording is still being saved.\n"
+                    f"{what} still being saved.\n"
                     "The app will close as soon as it's done.",
                 )
             return
@@ -1868,7 +1921,7 @@ class RecorderApp:
             if thread.is_alive():
                 self.root.after(10000, _backup_cleanup)
                 return
-            if self.start_btn.cget("state") == tk.DISABLED and (
+            if self.start_btn.cget("state") == tk.DISABLED and not self._is_saving() and (
                 not self.recorder or not self.recorder.recording
             ):
                 self.logger.warning(f"Backup cleanup triggered {label} - re-enabling buttons")
@@ -1876,9 +1929,84 @@ class RecorderApp:
 
         self.root.after(self.BACKUP_CLEANUP_MS, _backup_cleanup)
 
+    def _on_main_thread(self, fn, *args):
+        """Run fn on the Tk main thread (from any thread)."""
+        try:
+            self.root.after(0, fn, *args)
+        except (RuntimeError, tk.TclError):
+            pass  # the app is closing; the work itself carries on
+
+    def _enqueue_save(self, job: SaveJob):
+        """Queue a stopped recording to be saved (any thread)."""
+        with self._save_lock:
+            self._saves_pending += 1
+            waiting = self._saves_pending - 1
+            if self._save_worker is None or not self._save_worker.is_alive():
+                self._save_worker = threading.Thread(
+                    target=self._save_worker_loop, daemon=True
+                )
+                self._save_worker.start()
+        self._save_queue.put(job)
+        if waiting:
+            self._log(f"Recording stopped; it will be saved after {waiting} more")
+        else:
+            self._log("Recording stopped; saving it...")
+        self._on_main_thread(self._show_save_progress, None)
+
+    def _save_worker_loop(self):
+        """Save queued recordings one at a time, in the order they stopped."""
+        while True:
+            job = self._save_queue.get()
+            try:
+                self._on_main_thread(self._show_save_progress, 0.0)
+                final_output = self._process_output(job)
+                self._on_main_thread(self._save_finished, final_output)
+            except Exception as e:  # noqa: BLE001  # one bad save mustn't stop the queue
+                self.logger.error(f"Saving a recording failed: {e}")
+                self._on_main_thread(
+                    self._message, messagebox.showerror, "Error",
+                    f"A recording couldn't be saved: {e}",
+                )
+            finally:
+                with self._save_lock:
+                    self._saves_pending -= 1
+                self._on_main_thread(self._show_save_progress, None)
+
+    def _show_save_progress(self, percentage: float | None):
+        self.save_panel.show_progress(self._saves_pending, percentage)
+        self._update_start_button()
+
+    def _block_start(self):
+        """Disable Start while a recording starts, runs or stops.
+
+        _cleanup_recording lifts the block when that's over.
+        """
+        self._start_blocked = True
+        self.start_btn.config(state=tk.DISABLED)
+
+    def _update_start_button(self):
+        """Enable Start unless a recording is starting, running or stopping,
+        or (background saving off) a recording is still being saved."""
+        busy = (
+            getattr(self, "_start_blocked", False)
+            or (self.recorder is not None and self.recorder.recording)
+            or (not self.config.background_saving and self._saves_pending > 0)
+        )
+        self.start_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
+
+    def _save_finished(self, final_output: str | None):
+        if final_output:
+            self.last_saved_recording = final_output
+            self.open_file_btn.config(state=tk.NORMAL)
+            self._log(f"✓ Recording saved: {final_output}")
+        else:
+            self._log("✗ Failed to save a recording")
+
     def _is_saving(self) -> bool:
+        """Stopping, or recordings still waiting to be saved."""
         thread = getattr(self, "_saving_thread", None)
-        return thread is not None and thread.is_alive()
+        stopping = thread is not None and thread.is_alive()
+        return stopping or getattr(self, "_saves_pending", 0) > 0
 
     def _close_when_saved(self):
         """Close the app once the recording has been saved."""

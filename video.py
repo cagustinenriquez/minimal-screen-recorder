@@ -1,6 +1,7 @@
 """Video capture functionality for the screen recorder."""
 
 import logging
+import shutil
 import subprocess
 import threading
 import time
@@ -24,20 +25,32 @@ class VideoCaptureError(Exception):
 
 
 class _MssFrameSource:
-    """Frames from the X11 screen via mss (black on Wayland)."""
+    """Frames from the X11 screen via mss (black on Wayland).
+
+    mss 10 keeps its X11 connection per thread: a connection opened on one
+    thread fails on another ("'_thread._local' object has no attribute
+    'display'"). The app opens the capture on a helper thread (for the
+    Wayland share dialog) and grabs on the recording thread, so the
+    connection is opened on first use by the thread that grabs.
+    """
 
     def __init__(self, monitor_index: int):
         self.monitor_index = monitor_index
         self.sct = None
+        self._sct_thread = None
         self.monitor = None
 
     def __enter__(self):
-        if self.sct is None:
-            self.sct = mss.mss()
-            self.monitor = self.sct.monitors[self.monitor_index]
+        if self.monitor is None:
+            with mss.mss() as sct:
+                self.monitor = dict(sct.monitors[self.monitor_index])
         return self
 
     def grab(self) -> np.ndarray:
+        if self.sct is None or self._sct_thread is not threading.current_thread():
+            self._close()
+            self.sct = mss.mss()
+            self._sct_thread = threading.current_thread()
         # mss gives BGRA; dropping alpha leaves BGR, which OpenCV expects
         return np.array(self.sct.grab(self.monitor))[:, :, :3]
 
@@ -45,10 +58,17 @@ class _MssFrameSource:
     def size(self) -> tuple[int, int]:
         return (self.monitor["width"], self.monitor["height"])
 
-    def __exit__(self, *exc):
+    def _close(self):
         if self.sct is not None:
-            self.sct.close()
+            try:
+                self.sct.close()
+            except Exception:  # noqa: BLE001  # opened on another thread
+                pass
             self.sct = None
+            self._sct_thread = None
+
+    def __exit__(self, *exc):
+        self._close()
         return False
 
 
@@ -530,6 +550,15 @@ def _has_video(path: str) -> bool:
         return False
 
 
+def _low_priority(cmd: list[str]) -> list[str]:
+    """Run a merge below normal priority (nice 10).
+
+    Saving runs in the background, possibly while a new recording is being
+    captured: the capture must get the CPU first or it drops frames.
+    """
+    return ["nice", "-n", "10", *cmd] if shutil.which("nice") else cmd
+
+
 def merge_audio_video(
     video_path: str,
     audio_path: str,
@@ -718,7 +747,7 @@ def _merge_once(
                 cmd[1:1] = ["-progress", "pipe:1"]  # global option, goes first
 
                 process = subprocess.Popen(
-                    cmd,
+                    _low_priority(cmd),
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -856,7 +885,7 @@ def _merge_once(
                 )
                 callback_logger.info(f"FFmpeg timeout set to {timeout_seconds} seconds")
                 result = subprocess.run(
-                    cmd,
+                    _low_priority(cmd),
                     capture_output=True,
                     text=True,
                     timeout=timeout_seconds,
@@ -867,7 +896,7 @@ def _merge_once(
             # Fallback to simple execution without progress
             # Use conservative timeout for long files
             result = subprocess.run(
-                cmd,
+                _low_priority(cmd),
                 capture_output=True,
                 text=True,
                 timeout=7200,  # 2 hour timeout for very long recordings
