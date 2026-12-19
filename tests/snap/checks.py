@@ -160,6 +160,31 @@ def _():
     return f"{shot.size[0]}x{shot.size[1]}"
 
 
+@check("recording the screen as the app does (X11)")
+def _():
+    # The app opens the capture on a helper thread and grabs on the recording
+    # thread; 2.1.0-2.2.0 recorded no picture on X11 that way (mss 10 keeps
+    # its connection per thread). Grabbing on the opening thread hid it.
+    import tempfile
+    import threading
+    import time
+
+    from video import ScreenRecorder
+
+    rec = ScreenRecorder(10)
+    t = threading.Thread(target=rec.open_capture)
+    t.start()
+    t.join()
+    rec.start_recording(os.path.join(tempfile.mkdtemp(), "check_temp.avi"))
+    time.sleep(2)
+    rec.stop_recording()
+    if rec.frames_recorded < 15 or rec.capture_error:
+        raise RuntimeError(
+            f"{rec.frames_recorded} frames in 2 s at 10 fps; error: {rec.capture_error}"
+        )
+    return f"{rec.frames_recorded} frames"
+
+
 @check("audio permission detected")
 def _():
     from audio import snap_audio_record_missing

@@ -24,20 +24,32 @@ class VideoCaptureError(Exception):
 
 
 class _MssFrameSource:
-    """Frames from the X11 screen via mss (black on Wayland)."""
+    """Frames from the X11 screen via mss (black on Wayland).
+
+    mss 10 keeps its X11 connection per thread: a connection opened on one
+    thread fails on another ("'_thread._local' object has no attribute
+    'display'"). The app opens the capture on a helper thread (for the
+    Wayland share dialog) and grabs on the recording thread, so the
+    connection is opened on first use by the thread that grabs.
+    """
 
     def __init__(self, monitor_index: int):
         self.monitor_index = monitor_index
         self.sct = None
+        self._sct_thread = None
         self.monitor = None
 
     def __enter__(self):
-        if self.sct is None:
-            self.sct = mss.mss()
-            self.monitor = self.sct.monitors[self.monitor_index]
+        if self.monitor is None:
+            with mss.mss() as sct:
+                self.monitor = dict(sct.monitors[self.monitor_index])
         return self
 
     def grab(self) -> np.ndarray:
+        if self.sct is None or self._sct_thread is not threading.current_thread():
+            self._close()
+            self.sct = mss.mss()
+            self._sct_thread = threading.current_thread()
         # mss gives BGRA; dropping alpha leaves BGR, which OpenCV expects
         return np.array(self.sct.grab(self.monitor))[:, :, :3]
 
@@ -45,10 +57,17 @@ class _MssFrameSource:
     def size(self) -> tuple[int, int]:
         return (self.monitor["width"], self.monitor["height"])
 
-    def __exit__(self, *exc):
+    def _close(self):
         if self.sct is not None:
-            self.sct.close()
+            try:
+                self.sct.close()
+            except Exception:  # noqa: BLE001  # opened on another thread
+                pass
             self.sct = None
+            self._sct_thread = None
+
+    def __exit__(self, *exc):
+        self._close()
         return False
 
 

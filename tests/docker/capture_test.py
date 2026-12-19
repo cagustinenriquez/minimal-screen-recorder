@@ -1,4 +1,4 @@
-"""Wayland capture test: recording must not freeze before the first picture.
+"""Capture tests: the screen must really be recorded, on Wayland and X11.
 
 Covers what went wrong in 2.1.3: when the desktop hadn't sent a picture yet,
 grab() locked itself up, the recording thread froze, and an 18-minute
@@ -6,6 +6,9 @@ recording came out with sound but no video. Checks that:
   - grab() returns a black frame (doesn't hang) before the first picture
   - grab() returns the picture once one arrives
   - each screen-share request gets a new name, also across recordings
+  - X11: a capture opened on one thread records on another (2.1.0-2.2.0
+    recorded no picture on X11: mss 10 keeps its connection per thread, and
+    the app opens the capture on a helper thread)
 """
 
 import os
@@ -67,8 +70,27 @@ def main():
            len(set(names)) == len(names), ", ".join(names))
 
 
+def x11_thread_test():
+    import tempfile
+    import time
+
+    from video import ScreenRecorder
+
+    rec = ScreenRecorder(10)
+    t = threading.Thread(target=rec.open_capture)  # as the app does
+    t.start()
+    t.join()
+    rec.start_recording(os.path.join(tempfile.mkdtemp(), "x11_temp.avi"))
+    time.sleep(3)
+    rec.stop_recording()
+    record("X11: capture opened on another thread records the screen",
+           rec.frames_recorded >= 25 and not rec.capture_error,
+           f"{rec.frames_recorded} frames in 3 s at 10 fps; error: {rec.capture_error!r}")
+
+
 try:
     main()
+    x11_thread_test()
 except Exception as e:  # noqa: BLE001
     record("capture test", False, str(e).strip().splitlines()[-1])
 
