@@ -228,8 +228,12 @@ def main():
                f"(want {spacing * 1000:.0f} ms); clicks {len(c1)} + {len(c2)}")
 
 
-def run_app(folder, seconds, split, part_seconds=6):
-    """Record `seconds` with the real app (Start ... Stop), sound included."""
+def run_app(folder, seconds, split, part_seconds=6, during=None, chosen=None):
+    """Record `seconds` with the real app (Start ... Stop), sound included.
+
+    during(app) runs once, 1 s into the recording. chosen: answer the
+    "save as" dialog with this file name (auto-numbering off).
+    """
     import ui
     from ui import RecorderApp
 
@@ -243,6 +247,9 @@ def run_app(folder, seconds, split, part_seconds=6):
     for name in ("showerror", "showwarning", "showinfo"):
         setattr(ui.messagebox, name, lambda *a, **k: None)
     ui.messagebox.askyesno = lambda *a, **k: True
+    if chosen:
+        app.config.auto_increment_filename = False
+        ui.filedialog.asksaveasfilename = lambda *a, **k: chosen
     # Record record_sink with no app routed (silence, but real sound files)
     app.app_checkboxes.clear()
     app.app_checkboxes["none"] = tk.BooleanVar(value=True)
@@ -260,6 +267,9 @@ def run_app(folder, seconds, split, part_seconds=6):
             state["t"] = time.monotonic()
         elif "t" in state and not state.get("stopped"):
             state["parts_seen"].add(app.recording_panel.status_label.cget("text"))
+            if during and not state.get("during") and time.monotonic() - state["t"] > 1:
+                state["during"] = True
+                during(app)
             if time.monotonic() - state["t"] > seconds:
                 state["stopped"] = True
                 app.stop_recording()
@@ -305,6 +315,33 @@ def app_test():
            f"files: {sorted(os.listdir(folder))}")
 
 
+def settings_change_test():
+    """Settings changed during a recording apply to the next one.
+
+    2.2.0-2.3.0 (found in hand test): turning auto-numbering off during a
+    recording made it save onto its own temp file, which the failed merge
+    then deleted: the recording was lost.
+    """
+    folder = tempfile.mkdtemp()
+
+    def change(app):
+        app.config.auto_increment_filename = False
+        app.config.split_recordings = True
+        app.config.output_format = "mkv"
+
+    run_app(folder, 3, split=False, during=change)
+    files = sorted(os.listdir(folder))
+    record("settings changed while recording: saved as started (recording_1.mp4)",
+           files == ["recording_1.mp4"], f"files: {files}")
+
+    chosen = os.path.join(folder, "my video.mp4")
+    run_app(folder, 3, split=True, chosen=chosen)
+    files = sorted(os.listdir(folder))
+    ok = os.path.exists(chosen) and duration(chosen, "a:0") > 1
+    record("chosen name: saved under it, with sound, no temp files left",
+           ok and files == ["my video.mp4", "recording_1.mp4"], f"files: {files}")
+
+
 def settings_test():
     from config import ConfigManager
     from ui import SettingsWindow
@@ -346,6 +383,7 @@ try:
     main()
     settings_test()
     app_test()
+    settings_change_test()
 except Exception as e:  # noqa: BLE001
     import traceback
     traceback.print_exc()

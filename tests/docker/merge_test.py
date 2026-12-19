@@ -8,6 +8,8 @@ stopped, leaving a video with no sound. Checks that:
     produces a file with sound
   - a video with no frames is reported as failed, not saved as a sound-only
     "recording" (what happened in 2.1.3 when the screen capture froze)
+  - MP4 is saved with x264's veryfast preset (2.3.0; medium was ~2.8x slower)
+  - a saved "webm" setting (offered before 2.3.0, never worked) becomes mp4
 """
 
 import os
@@ -59,6 +61,13 @@ def main():
            ok and "audio" in streams(out1),
            f"streams: {streams(out1) if os.path.exists(out1) else 'no file'}")
 
+    # x264 writes its settings into the file: veryfast is subme=2, medium 7
+    data = open(out1, "rb").read() if os.path.exists(out1) else b""
+    ok = b"subme=2 " in data
+    record("MP4 saved with x264 veryfast", ok,
+           "" if ok else "subme=7 (medium)" if b"subme=7 " in data
+           else "x264 settings not found")
+
     # 2. First attempt fails (codec that doesn't exist) -> fast retry
     out2 = os.path.join(tmp, "out2.mp4")
     ok = merge_audio_video(video, audio, out2, video_codec="no_such_codec",
@@ -81,8 +90,43 @@ def main():
            f"returned {ok}, output exists: {os.path.exists(out3)}")
 
 
+
+def same_file_test():
+    tmp = tempfile.mkdtemp()
+    video = os.path.join(tmp, "rec_temp.avi")
+    audio = os.path.join(tmp, "a.wav")
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc=size=320x240:rate=20:duration=2", "-c:v", "mpeg4",
+                    "-vtag", "XVID", video], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi",
+                    "-i", "sine=duration=2", audio], check=True)
+    ok = merge_audio_video(video, audio, video, video_codec="libx264")
+    record("output same as input: refused, recording kept",
+           not ok and os.path.getsize(video) > 0, f"returned {ok}")
+
+
+def config_test():
+    import json
+
+    from config import ConfigManager
+
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "recorder_config.json")
+    with open(path, "w") as f:
+        json.dump({"output_format": "webm", "fps": 25}, f)
+    manager = ConfigManager(path)
+    manager.load_config()
+    record("saved \"webm\" format becomes mp4",
+           manager.config.output_format == "mp4" and manager.config.fps == 25
+           and "webm" not in manager.get_output_formats(),
+           f"format {manager.config.output_format}, fps {manager.config.fps}, "
+           f"offered {manager.get_output_formats()}")
+
+
 try:
     main()
+    config_test()
+    same_file_test()
 except Exception as e:  # noqa: BLE001
     record("merge test", False, str(e).strip().splitlines()[-1])
 

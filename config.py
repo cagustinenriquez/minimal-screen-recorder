@@ -89,6 +89,10 @@ class ConfigManager:
                     # measured, so drop the guess if the user never changed it.
                     if data.get("audio_delay_ms") == -250:
                         data["audio_delay_ms"] = 0
+                    # WebM was offered but could never be saved (XviD/AAC
+                    # can't go into WebM); it's no longer offered.
+                    if data.get("output_format") not in self.get_output_formats():
+                        data["output_format"] = "mp4"
                     for field in fields(RecorderConfig):
                         if field.name in data:
                             setattr(self.config, field.name, data[field.name])
@@ -185,7 +189,7 @@ class ConfigManager:
 
     def get_output_formats(self) -> list[str]:
         """Get available output formats."""
-        return ["mp4", "avi", "mkv", "webm", "mov"]
+        return ["mp4", "avi", "mkv", "mov"]
 
     def reset_to_defaults(self):
         """Reset configuration to default values."""
