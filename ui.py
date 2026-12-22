@@ -13,6 +13,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
 from audio import (
+    DESKTOP,
     SNAP_CONNECT_AUDIO_CMD,
     AudioCaptureError,
     SystemAudioCapture,
@@ -88,6 +89,15 @@ class RecordingPanel:
         else:
             self.status_label.config(text=self._status_text(), fg="#ffffff")
             self.info_label.config(text="", fg="#ffffff")
+
+    def show_still_hint(self, text: str | None):
+        """Show (or clear, with None) a hint that the picture isn't changing.
+
+        Only a hint, in the info line: the "NO PICTURE" warning wins.
+        """
+        if self.status_label.cget("text") == "⚠️ NO PICTURE":
+            return
+        self.info_label.config(text=text or "", fg="#fbbf24" if text else "#ffffff")
 
     def set_paused(self, paused: bool):
         """Update the status for pause/resume."""
@@ -800,6 +810,21 @@ class RecorderApp:
             ),
         )
 
+        # All desktop sound instead of chosen apps
+        self.desktop_var = tk.BooleanVar(value=DESKTOP in self.config.selected_apps)
+        tk.Checkbutton(
+            self.apps_frame,
+            text="🔊 Desktop (all sound)",
+            variable=self.desktop_var,
+            command=self._on_desktop_toggled,
+            bg="#1e1e1e",
+            fg="#ffffff",
+            selectcolor="#2e2e2e",
+            activebackground="#333333",
+        ).grid(row=0, column=0, columnspan=3, sticky="w", padx=5)
+        self.app_checkboxes[DESKTOP] = self.desktop_var
+        self._app_checks: list[tk.Checkbutton] = []
+
         available_apps = self.config_manager.get_available_apps()
         for idx, app in enumerate(available_apps):
             var = tk.BooleanVar(value=app in self.config.selected_apps)
@@ -812,8 +837,10 @@ class RecorderApp:
                 selectcolor="#2e2e2e",
                 activebackground="#333333",
             )
-            chk.grid(row=idx // 3, column=idx % 3, sticky="w", padx=5)
+            chk.grid(row=1 + idx // 3, column=idx % 3, sticky="w", padx=5)
             self.app_checkboxes[app] = var
+            self._app_checks.append(chk)
+        self._on_desktop_toggled()
 
         # Show about 5 rows at a time; scroll for the rest
         self.apps_frame.update_idletasks()
@@ -1027,6 +1054,12 @@ class RecorderApp:
         self._fit_window()
         self.root.geometry(f"+{x}+{y}")
 
+    def _on_desktop_toggled(self):
+        """Desktop sound includes every app: the single apps don't apply."""
+        state = tk.DISABLED if self.desktop_var.get() else tk.NORMAL
+        for chk in self._app_checks:
+            chk.config(state=state)
+
     def _bind_mousewheel(self, widget):
         """Scroll the sources list with the mouse wheel while hovering it."""
 
@@ -1137,9 +1170,10 @@ class RecorderApp:
                 return
 
             # Get selected apps
-            selected_apps = [
-                app for app, var in self.app_checkboxes.items() if var.get()
-            ]
+            selected_apps = (
+                [DESKTOP] if self.desktop_var.get() else
+                [app for app, var in self.app_checkboxes.items() if var.get()]
+            )
             record_mic = self.mic_var.get()
             if not selected_apps and not record_mic:
                 if not messagebox.askyesno(
@@ -1412,10 +1446,18 @@ class RecorderApp:
         self._watch_frames = -1
         self._watch_since = None
         self._capture_warned = False
+        self._still_hinted = False
         self.root.after(2000, self._watch_capture)
 
     # Seconds without a new video frame before warning the user
     CAPTURE_STALL_SECONDS = 6
+    # Seconds of the same picture, while the apps play sound, before the hint
+    STILL_PICTURE_SECONDS = 15
+    STILL_PICTURE_HINT = (
+        "The picture hasn't changed for a while, but sound is playing. "
+        "Recording a video in Chrome? Turn off \"Use graphics acceleration "
+        "when available\" in chrome://settings/system."
+    )
 
     def _watch_capture(self):
         """Warn during the recording if the screen stops being captured.
@@ -1449,7 +1491,26 @@ class RecorderApp:
                 "The screen isn't being recorded. "
                 "Stop and start a new recording."
             )
+        self._watch_still_picture(rec, panel)
         self.root.after(2000, self._watch_capture)
+
+    def _watch_still_picture(self, rec, panel):
+        """Hint when the picture stays the same while the apps play sound.
+
+        GNOME's screen share can send no new pictures of a video playing in
+        Chrome (graphics acceleration on): the recording looks frozen.
+        """
+        still = rec.still_for() >= self.STILL_PICTURE_SECONDS
+        sound = bool(self.audio_capture and self.audio_capture.app_sound_playing())
+        if still and sound and not self._still_hinted and not self._capture_warned:
+            self._still_hinted = True
+            self._log(f"WARNING: picture unchanged for {rec.still_for():.0f} s "
+                      "while sound is playing")
+            panel.show_still_hint(self.STILL_PICTURE_HINT)
+        elif self._still_hinted and not still:
+            self._still_hinted = False
+            self._log("Picture is changing again")
+            panel.show_still_hint(None)
 
     def stop_recording(self):
         """Stop recording with proper cleanup."""

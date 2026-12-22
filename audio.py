@@ -9,6 +9,8 @@ import wave
 from collections import deque
 from collections.abc import Callable
 
+import numpy as np
+
 from utils import CallbackLogger
 
 
@@ -107,6 +109,8 @@ class _ParecStream:
     # Audio is written this late, so a split (auto-cut) asked for a moment
     # after the cut still lands on the exact sample.
     SPLIT_HOLD = 1.0
+    # Peak (16-bit) above which a chunk counts as sound: about -40 dBFS
+    SOUND_LEVEL = 330
 
     def __init__(self, device: str, output_file: str, sample_rate: int,
                  channels: int, logger: CallbackLogger, watch: bool = False):
@@ -130,6 +134,8 @@ class _ParecStream:
         self._splits: deque[_Split] = deque()
         self._splits_lock = threading.Lock()
         self._file_start_index = 0
+        # time.monotonic() of the last chunk with audible sound (None: none yet)
+        self.last_sound: float | None = None
 
     def start(self, wait: float = 5.0) -> None:
         cmd = [
@@ -255,6 +261,10 @@ class _ParecStream:
                     if self.start_time is None or estimate < self.start_time:
                         self.start_time = estimate
                 held.append([first_index, data, not (self.paused or self.lost)])
+                if usable and not self.paused and np.abs(
+                    np.frombuffer(data, dtype=np.int16)
+                ).max() >= self.SOUND_LEVEL:
+                    self.last_sound = time.monotonic()
                 held_frames += usable // bytes_per_frame
                 with self._splits_lock:
                     # Split once the audio has reached the cut
@@ -415,6 +425,10 @@ class AudioPart:
         return app_file, app_start
 
 
+# Pseudo-app: record everything the speakers play instead of chosen apps
+DESKTOP = "Desktop (all sound)"
+
+
 class SystemAudioCapture:
     """Handles system audio capture using PulseAudio."""
 
@@ -430,7 +444,11 @@ class SystemAudioCapture:
         self.null_sink_module: str | None = None
         self.loopback_module: str | None = None
         self.original_default_sink: str | None = None
-        self.apps_to_capture = selected_apps
+        # "Desktop": record the default output's monitor (all sound, also
+        # apps started later) instead of routing chosen apps to record_sink
+        self.desktop = DESKTOP in selected_apps
+        self.apps_to_capture = [] if self.desktop else selected_apps
+        self.desktop_source: str | None = None
         self.sample_rate = sample_rate
         self.channels = channels
         self.is_setup = False
@@ -633,6 +651,9 @@ class SystemAudioCapture:
             self.original_default_sink = result.stdout.strip()
             self.callback_logger.debug(f"Original sink: {self.original_default_sink}")
 
+            if self.desktop:
+                return self._setup_desktop()
+
             # Create null sink for recording
             result = self._run_pactl_command(
                 [
@@ -675,14 +696,7 @@ class SystemAudioCapture:
                 f"Keeping {self.original_default_sink} as default output"
             )
 
-            if self.record_microphone:
-                self.mic_source = self.get_microphone()
-                if self.mic_source:
-                    self.callback_logger.info(f"Microphone: {self.mic_source}")
-                else:
-                    self.callback_logger.warning(
-                        "No microphone found; recording without it"
-                    )
+            self._setup_microphone()
 
             # Move existing apps to record sink
             moved_count = (
@@ -699,6 +713,31 @@ class SystemAudioCapture:
             self.callback_logger.error(f"Audio setup failed: {e}")
             self.cleanup()  # Clean up any partial setup
             return False
+
+    def _setup_desktop(self) -> bool:
+        """Record all desktop sound: the monitor of the speakers in use.
+
+        Nothing is routed or loaded, so nothing can be left behind or play
+        twice. The microphone (if chosen) is still recorded on its own.
+        """
+        if not self.original_default_sink:
+            raise AudioCaptureError("No sound output found")
+        self.desktop_source = f"{self.original_default_sink}.monitor"
+        self.callback_logger.info(f"Recording all desktop sound: {self.desktop_source}")
+        self._setup_microphone()
+        self.is_setup = True
+        self.callback_logger.info("Audio setup complete (desktop sound).")
+        return True
+
+    def _setup_microphone(self) -> None:
+        if self.record_microphone:
+            self.mic_source = self.get_microphone()
+            if self.mic_source:
+                self.callback_logger.info(f"Microphone: {self.mic_source}")
+            else:
+                self.callback_logger.warning(
+                    "No microphone found; recording without it"
+                )
 
     def get_microphone(self) -> str | None:
         """The chosen microphone if it's connected, else the default input.
@@ -732,7 +771,8 @@ class SystemAudioCapture:
         self.paused = False
         try:
             stream = _ParecStream(
-                "record_sink.monitor", output_file, self.sample_rate,
+                self.desktop_source or "record_sink.monitor", output_file,
+                self.sample_rate,
                 self.channels, self.callback_logger,
             )
             stream.start()
@@ -777,6 +817,15 @@ class SystemAudioCapture:
             mic_split = self._mic_stream.split_at(at, new_mic)
             self.mic_file = new_mic
         return AudioPart(app_split, mic_split, self.callback_logger)
+
+    def app_sound_playing(self, within: float = 3.0) -> bool:
+        """Whether the recorded apps made audible sound in the last `within` s
+        (the microphone doesn't count)."""
+        stream = self._app_stream
+        return bool(
+            stream and stream.last_sound is not None
+            and time.monotonic() - stream.last_sound <= within
+        )
 
     def pause_recording(self) -> None:
         """Pause or resume the audio recording."""
@@ -885,6 +934,7 @@ class SystemAudioCapture:
             self.loopback_module = None
             self.original_default_sink = None
             self.is_setup = False
+            self.desktop_source = None
 
             if success:
                 self.callback_logger.info("Audio cleanup completed successfully")

@@ -110,6 +110,9 @@ class ScreenRecorder:
         # Statistics
         self.frames_recorded = 0
         self.frames_dropped = 0
+        self.pictures_changed = 0  # frames that differ from the one before
+        self.picture_changed_at: float | None = None
+        self._picture = None
         self.start_time: float | None = None
         self.capture_error: str | None = None
         self._source = None  # capture opened ahead of time by open_capture()
@@ -256,6 +259,8 @@ class ScreenRecorder:
                         if clock_start is not None:
                             clock_start += time.monotonic() - pause_began
                         pause_began = None
+                        # Time spent paused doesn't count as a still picture
+                        self.picture_changed_at = time.monotonic()
 
                     try:
                         # Capture frame (BGR)
@@ -264,6 +269,7 @@ class ScreenRecorder:
                         if clock_start is None:
                             clock_start = now
                             self.first_frame_time = time.time()
+                        self._note_picture(frame, now)
 
                         # Verify frame dimensions match expected size
                         if frame.shape[:2] != (screen_size[1], screen_size[0]):
@@ -376,8 +382,29 @@ class ScreenRecorder:
             total_time = time.time() - self.start_time if self.start_time else 0
             self.callback_logger.info(
                 f"=== RECORDING STATS: {self.frames_recorded} frames, "
-                f"{self.frames_dropped} dropped, {total_time:.1f}s ==="
+                f"{self.frames_dropped} dropped, {total_time:.1f}s, "
+                f"{self.pictures_changed} new pictures "
+                f"({100 * self.pictures_changed / max(1, self.frames_recorded):.0f}%) ==="
             )
+
+    def _note_picture(self, frame: np.ndarray, now: float) -> None:
+        """Count pictures that differ from the last one.
+
+        Some screens send no new picture even though something moves (e.g. a
+        video in Chrome with graphics acceleration on Wayland): the frames
+        are then copies. A coarse grid of pixels is enough to see a change.
+        """
+        small = frame[::16, ::16]
+        if self._picture is None or not np.array_equal(small, self._picture):
+            self._picture = small.copy()
+            self.pictures_changed += 1
+            self.picture_changed_at = now
+
+    def still_for(self) -> float:
+        """Seconds the recorded picture hasn't changed (0 when paused)."""
+        if self.paused or self.picture_changed_at is None:
+            return 0.0
+        return time.monotonic() - self.picture_changed_at
 
     def _cut(self, writer, screen_size, slot_monotonic: float):
         """Auto-cut: continue in a new file from this frame slot on.
@@ -454,6 +481,9 @@ class ScreenRecorder:
         self.capture_error = None
         self.part = 1
         self.part_frames = 0
+        self.pictures_changed = 0
+        self.picture_changed_at: float | None = None
+        self._picture = None  # coarse copy of the last picture, to spot changes
         self.start_time = time.time()
         # Wall-clock time of the first captured frame (set by the loop)
         self.first_frame_time: float | None = None
