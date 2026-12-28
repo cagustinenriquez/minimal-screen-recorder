@@ -38,12 +38,15 @@ class Stub:
     """Just the parts of RecorderApp the tested methods use."""
 
     CAPTURE_STALL_SECONDS = 0.5
+    STILL_PICTURE_SECONDS = RecorderApp.STILL_PICTURE_SECONDS
+    STILL_PICTURE_HINT = RecorderApp.STILL_PICTURE_HINT
 
     def __init__(self, root):
         self.root = root
         self.logs = []
         self.recorder = SimpleNamespace(
-            recording=True, paused=False, frames_recorded=0, capture_error=None
+            recording=True, paused=False, frames_recorded=0, capture_error=None,
+            still_for=lambda: 0.0,
         )
         timer = SimpleNamespace(is_running=False)
         self.recording_panel = RecordingPanel(root, timer)
@@ -52,6 +55,8 @@ class Stub:
         self._watch_frames = -1
         self._watch_since = None
         self._capture_warned = False
+        self._still_hinted = False
+        self.audio_capture = None
         self.audio_file = None
 
     def _log(self, msg):
@@ -59,6 +64,9 @@ class Stub:
 
     def _watch_capture(self):
         RecorderApp._watch_capture(self)
+
+    def _watch_still_picture(self, rec, panel):
+        RecorderApp._watch_still_picture(self, rec, panel)
 
     def _set_on_top(self, on_top):
         RecorderApp._set_on_top(self, on_top)
