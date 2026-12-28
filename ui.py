@@ -21,6 +21,7 @@ from audio import (
     snap_audio_record_missing,
 )
 from config import ConfigManager
+from power import SNAP_CONNECT_SHUTDOWN_CMD, power_off, shutdown_permission_missing
 from utils import (
     RecordingTimer,
     check_dependencies,
@@ -879,6 +880,21 @@ class RecorderApp:
         self.save_panel.frame.grid_remove()
         row += 1
 
+        # Countdown before shutting down, with a way out
+        self.shutdown_frame = tk.Frame(main_frame, bg="#3a2a10", padx=12, pady=6)
+        self.shutdown_label = tk.Label(
+            self.shutdown_frame, text="", font=("Arial", 11, "bold"),
+            bg="#3a2a10", fg="#fbbf24",
+        )
+        self.shutdown_label.pack(side=tk.LEFT)
+        tk.Button(
+            self.shutdown_frame, text="Cancel", command=self._cancel_shutdown,
+            bg="#3a3a3a", fg="white", activebackground="#5a5a5a",
+        ).pack(side=tk.RIGHT)
+        self.shutdown_frame.grid(row=row, column=0, columnspan=3, sticky="ew", pady=(0, 10))
+        self.shutdown_frame.grid_remove()
+        row += 1
+
         # Control buttons: recording controls on one row, the rest below
         buttons_frame = tk.Frame(main_frame, bg="#1e1e1e")
         buttons_frame.grid(row=row, column=0, columnspan=3, pady=(10, 5))
@@ -938,6 +954,20 @@ class RecorderApp:
         )
         self.open_file_btn.pack(side=tk.LEFT, padx=5)
 
+        row += 1
+        # Off every time the app starts: never a surprise shutdown
+        self.shutdown_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(
+            main_frame,
+            text="⏻ Shut down the computer when saving is done",
+            variable=self.shutdown_var,
+            command=self._on_shutdown_toggled,
+            bg="#1e1e1e", fg="#ffffff", selectcolor="#2e2e2e",
+            activebackground="#333333",
+        ).grid(row=row, column=0, columnspan=3, sticky="w")
+        self._shutdown_saved = 0  # recordings saved since it was ticked
+        self._shutdown_failed = False
+        self._shutdown_left: int | None = None  # countdown seconds, None: none
         row += 1
 
         # Keyboard shortcuts help
@@ -1147,6 +1177,13 @@ class RecorderApp:
         # or waiting for a save with background saving off)
         if self.start_btn.cget("state") == tk.DISABLED:
             return
+        if self._shutdown_left is not None:
+            # Recording again: stop the countdown, shut down after this one
+            self._shutdown_left = None
+            self._shutdown_saved = 0
+            self.shutdown_frame.grid_remove()
+            self._refit_window()
+            self._log("Shutdown postponed until this recording is saved")
         try:
             self._log("=== START RECORDING CALLED ===")
             # Each recording gets a number. Delayed backup cleanups from an
@@ -2199,6 +2236,7 @@ class RecorderApp:
                 self._on_main_thread(self._save_finished, final_output)
             except Exception as e:  # noqa: BLE001  # one bad save mustn't stop the queue
                 self.logger.error(f"Saving a recording failed: {e}")
+                self._on_main_thread(self._save_finished, None)
                 self._on_main_thread(
                     self._message, messagebox.showerror, "Error",
                     f"A recording couldn't be saved: {e}",
@@ -2211,6 +2249,83 @@ class RecorderApp:
     def _show_save_progress(self, percentage: float | None):
         self.save_panel.show_progress(self._saves_pending, percentage)
         self._update_start_button()
+        if percentage is None:
+            self._maybe_shutdown()
+
+    # Seconds to cancel before the computer shuts down
+    SHUTDOWN_DELAY = 60
+
+    def _on_shutdown_toggled(self):
+        if not self.shutdown_var.get():
+            self._log("Won't shut down when saving is done")
+            return
+        if shutdown_permission_missing():
+            self.shutdown_var.set(False)
+            self._message(
+                messagebox.showinfo, "Permission needed",
+                "To shut down the computer, the app needs a permission. "
+                f"Run this once in a terminal:\n\n{SNAP_CONNECT_SHUTDOWN_CMD}",
+            )
+            return
+        self._shutdown_saved, self._shutdown_failed = 0, False
+        self._log("Will shut down the computer when saving is done")
+        self._maybe_shutdown()
+
+    def _maybe_shutdown(self):
+        """Start the countdown once every recording is saved (main thread)."""
+        if not self.shutdown_var.get() or self._shutdown_left is not None:
+            return
+        if self._shutdown_failed:
+            # The error message must be seen, and the files are kept
+            self.shutdown_var.set(False)
+            self._log("Not shutting down: a recording couldn't be saved")
+            return
+        recording = self.recorder is not None and self.recorder.recording
+        if (self._shutdown_saved == 0 or recording or self._start_blocked
+                or self._is_saving()):
+            return
+        self._shutdown_left = self.SHUTDOWN_DELAY
+        self._log(f"Everything is saved; shutting down in {self.SHUTDOWN_DELAY} s")
+        self.shutdown_frame.grid()
+        self._refit_window()
+        self._shutdown_tick()
+
+    def _shutdown_tick(self):
+        if self._shutdown_left is None:
+            return  # cancelled
+        if self._shutdown_left <= 0:
+            self._shutdown_left = None
+            self.shutdown_label.config(text="⏻ Shutting down...")
+            threading.Thread(target=self._power_off, daemon=True).start()
+            return
+        self.shutdown_label.config(
+            text=f"⏻ Shutting down in {self._shutdown_left} s"
+        )
+        self._shutdown_left -= 1
+        self.root.after(1000, self._shutdown_tick)
+
+    def _power_off(self):
+        """Ask the system to power off (worker thread)."""
+        self._log("Shutting down the computer")
+        error = power_off()
+        if error:
+            self._log(f"Couldn't shut down: {error}")
+            self._on_main_thread(self._shutdown_failed_to_start, error)
+
+    def _shutdown_failed_to_start(self, error: str):
+        self._cancel_shutdown(log=False)
+        self._message(messagebox.showerror, "Couldn't shut down",
+                      f"The computer couldn't be shut down:\n\n{error}")
+
+    def _cancel_shutdown(self, log: bool = True):
+        """Stop the countdown and untick the option (main thread)."""
+        was_counting = self._shutdown_left is not None
+        self._shutdown_left = None
+        self.shutdown_var.set(False)
+        self.shutdown_frame.grid_remove()
+        self._refit_window()
+        if log and was_counting:
+            self._log("Shutdown cancelled")
 
     def _background_saving(self) -> bool:
         """Auto-cut saves parts while recording, so it implies background saving."""
@@ -2277,6 +2392,10 @@ class RecorderApp:
         self.start_btn.config(state=tk.DISABLED if busy else tk.NORMAL)
 
     def _save_finished(self, final_output: str | None):
+        if final_output:
+            self._shutdown_saved += 1
+        else:
+            self._shutdown_failed = True
         if final_output:
             self.last_saved_recording = final_output
             self.open_file_btn.config(state=tk.NORMAL)
